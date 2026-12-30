@@ -15,6 +15,7 @@ import { writeFrontmatterBlock, writeFrontmatterField, removeFrontmatterField, r
 import { readScheduleState, grantSummary } from './schedule.js';
 import { runWitness } from './runner.js';
 import { foldAccretion } from './accretion.js';
+import { summary, depositRole, foldDeposits } from './kernel.js';
 
 const execFileP = promisify(execFile);
 
@@ -116,6 +117,20 @@ export async function resolveRelTarget({ board, dir }, raw) {
   if (piece) return storedRelTarget(piece);
   if (parseCurie(value)) return value; // frontier CURIE — typed forward-ref still allowed
   throw new Error(`refs: "${value}" not found as a handle; use a slug/id/CURIE the board knows, or type:slug for a frontier ref`);
+}
+
+// The subject of a fact: a card or record is stored the way a link stores it; any
+// other `namespace:id` (tenant:acme, board:kanbento) is stored as given — unless its
+// namespace is a type this board knows, where a miss is a typo, not a new subject.
+// Returns { subject, piece } (piece null for a free subject).
+export async function resolveFactSubject({ board, dir }, raw) {
+  const value = String(raw ?? '').trim();
+  const piece = value ? await resolvePiece({ board, dir }, value) : null;
+  if (piece) return { subject: storedRelTarget(piece), piece };
+  const m = /^([A-Za-z][\w.-]*):(\S+)$/.exec(value);
+  if (!m) throw new Error(`fact: "${value}" is not a card or record on this board, nor a namespace:id — name a card (slug, id, CURIE) or a record (CURIE), or give any other subject as namespace:id (board:kanbento, tenant:acme)`);
+  if (typeDef(board.manifest, m[1])) throw new Error(`fact: no ${m[1]} "${m[2]}" on this board — ${m[1]} is a type it knows, so the subject must name an existing one (find it: kanbento search ${m[2]})`);
+  return { subject: value, piece: null };
 }
 
 // Resolve every value in a refs map. PURE over the map shape; resolution is
@@ -757,6 +772,114 @@ export async function mergeCards({ board, dir }, from, into, { title, discardDoc
     dropped = rel;
   }
   return { card, dropped };
+}
+
+// `deposit` — a card's content becomes a record in the knowledge layer; what happens
+// to the card is derived from its stage's role (depositRole in kernel.js):
+//   options — it owed nothing: the record CONTINUES the card (same kanbento_id, same
+//             slug, title, body, forward edges, scope), the bound doc moves to the
+//             record's path, and the card folds out of the board with no disposition.
+//   done    — it delivered an answer: the record gets its own identity and a `from`
+//             edge to the card; the card stays, gains a `deposited` edge (the event's
+//             fold), and its bound doc becomes a one-line pointer to the record.
+// Everything that can fail is validated before the first write; the record file is
+// written before the event and removed again if the event is refused (a veto), so a
+// failed deposit leaves no orphan file and no event without its file.
+export async function depositCard({ board, dir }, ref, opts = {}) {
+  const card = await board.card(ref);
+  if (!card) {
+    const gone = depositedMatch(await board.events(), ref);
+    if (gone) throw new Error(`deposit: card "${ref}" was already deposited as ${gone.curie} (${gone.path})`);
+    throw new Error(`deposit: card "${ref}" not found`);
+  }
+  const role = depositRole(board.manifest, card); // refuses archived and open-obligation cards
+  const prior = foldDeposits(await board.events()).get(card.id);
+  if (prior) throw new Error(`deposit: card is already deposited as ${prior.curie} (${prior.path})`);
+  const cardDef = card.type ? typeDef(board.manifest, card.type) : null;
+  if (cardDef?.embodiment === 'folder') {
+    throw new Error(`deposit: card ${card.id.slice(0, 8)} is of the folder-embodied type "${card.type}" — a folder workspace is not a record body; deposit is refused for folder types`);
+  }
+  const typeId = opts.type ?? BUILTIN_NOTE.id;
+  const def = typeDef(board.manifest, typeId);
+  if (!def) throw new Error(`deposit: type "${typeId}" is not declared`);
+  if (isFlowType(def)) throw new Error(`deposit: "${typeId}" is a flow type — a deposit writes a record (flow:false); use transition/capture for cards`);
+  if (!def.embodiment || def.embodiment === 'none') throw new Error(`deposit: type "${typeId}" has no embodiment — nowhere to write`);
+  if (def.embodiment === 'folder') throw new Error(`deposit: type "${typeId}" is folder-embodied — deposit writes a single file; pick a file record type`);
+
+  const title = (opts.title != null && String(opts.title).trim()) ? String(opts.title).trim() : summary(card);
+  // The body: the bound doc's body verbatim when it has one, else the captured body.
+  const docRel = card.binding?.path ?? null;
+  const docAbs = docRel ? resolve(dir, docRel) : null;
+  let body = null;
+  if (docAbs && existsSync(docAbs)) {
+    const doc = await readFrontmatter(docAbs);
+    if (String(doc.body ?? '').trim()) body = doc.body;
+  }
+  if (body == null) body = String(card.body ?? '').trim() ? `${String(card.body).trim()}\n` : '';
+
+  const pool = role === 'options';
+  const id = pool ? card.id : randomUUID(); // the pool record continues the card's identity
+  const slug = opts.slug ? explicitSlug(opts.slug) : (card.slug ?? (titleSlug(title) || card.id.slice(0, 8)));
+  let artifact;
+  try {
+    artifact = embodimentArtifact(def, slug, id, dir, {}, { pinned: !!opts.slug });
+  } catch (e) {
+    throw new Error(`deposit: ${e.message}`);
+  }
+  const curie = `${def.id}:${artifact.slug}`;
+  const refs = pool
+    ? (card.payload?.refs && Object.keys(card.payload.refs).length ? card.payload.refs : null)
+    : { from: [storedRelTarget({ kind: 'card', card })] };
+  const recordScopes = card.scope != null ? [card.scope] : [];
+  const warnings = [];
+  if (pool) {
+    for (const [list, items] of Object.entries(card.checklists ?? {})) {
+      const open = (items ?? []).filter((it) => it && !it.done && !it.retracted).map((it) => it.text);
+      if (open.length) warnings.push(`open checklist items in "${list}" stay in the log and are not copied to the record: ${open.map((t) => `"${t}"`).join(', ')}`);
+    }
+  }
+
+  const abs = resolve(dir, artifact.path);
+  await mkdir(dirname(abs), { recursive: true });
+  const front = { kanbento_id: id, title };
+  if (opts.type) front.type = def.id;
+  if (def.status?.values) front[def.status.field ?? 'status'] = vocabTerms(def.status.values)[0];
+  try {
+    await writeFile(abs, `${newFrontmatter(front)}${body}`, 'utf8');
+    if (refs) await writeFrontmatterBlock(abs, 'refs', refs);
+    if (recordScopes.length) await writeFrontmatterBlock(abs, 'scope', recordScopes);
+    await writeFrontmatterField(abs, 'revised', revisionStamp());
+    await board.deposit(card.id, { curie, path: artifact.path });
+  } catch (e) {
+    await unlink(abs).catch(() => {});
+    throw e;
+  }
+
+  let docChange = null;
+  if (docAbs && existsSync(docAbs) && docAbs !== abs) {
+    if (pool) {
+      await unlink(docAbs); // the doc moved — the record holds it now
+      docChange = { removed: docRel };
+    } else {
+      const raw = await readFile(docAbs, 'utf8');
+      const { body: old } = await readFrontmatter(docAbs);
+      const head = raw.slice(0, raw.length - old.length); // frontmatter, byte-for-byte
+      await writeFile(docAbs, `${head}Deposited as \`${curie}\` → ${artifact.path}\n`, 'utf8');
+      docChange = { pointer: docRel };
+    }
+  }
+  return { card, role, id, curie, path: artifact.path, title, warnings, docChange };
+}
+
+// A pool-deposited card answering to `ref` (a stored handle, a slug@id composite, or
+// an id prefix) — the lookup a verb uses to name the record a missing card became.
+export function depositedMatch(events, ref) {
+  const r = String(ref ?? '').trim();
+  if (!r) return null;
+  const at = r.lastIndexOf('@');
+  const idPart = at >= 0 ? r.slice(at + 1) : r;
+  const hits = [...foldDeposits(events).values()].filter((d) => d.role === 'options' && (d.handles.includes(r) || (idPart && d.cardId.startsWith(idPart))));
+  return hits.length === 1 ? hits[0] : null;
 }
 
 // Files that claim to be card bound docs: untyped card paths plus embodied flow

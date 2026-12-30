@@ -95,12 +95,19 @@ function pathToken(template, path, token) {
 // this needs no `status` field (records may have none) and is not stage-oriented:
 // it returns each artifact's CURIE (type:slug), identity, title, and its `refs`
 // relation map (from frontmatter). Reuses artifactIndex / indexDocs / readFrontmatter.
-export async function indexRecords(def, root, { withBody = false } = {}) {
+// `tolerant`: a file that cannot be read is indexed by its path alone (no frontmatter)
+// instead of failing the whole index — for readers where one bad file must not sink the rest.
+export async function indexRecords(def, root, { withBody = false, tolerant = false } = {}) {
   const { pattern, exclude, folder, nested, base } = artifactIndex(def);
   const idField = def.identity ?? 'kanbento_id';
   const out = [];
   for (const path of await indexDocs(root, pattern, exclude)) {
-    const { data, body } = await readFrontmatter(join(root, path));
+    let data = {}, body = '';
+    try {
+      ({ data, body } = await readFrontmatter(join(root, path)));
+    } catch (e) {
+      if (!tolerant) throw e;
+    }
     const home = folder ? dirname(path) : path; // the workspace folder, or the file
     let slug, parent = null, ancestors = [];
     if (nested) {

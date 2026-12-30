@@ -1,0 +1,43 @@
+{
+  "name": "@kanbento/tui",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "kanbento tui — the board in a terminal, for humans: stage columns, a card view with its doc and history, and a link picker.",
+  "license": "FSL-1.1-Apache-2.0",
+  "homepage": "https://kanbento.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/quantify/kanbento.git",
+    "directory": "tui"
+  },
+  "bugs": {
+    "url": "https://github.com/quantify/kanbento/issues"
+  },
+  "keywords": [
+    "kanban",
+    "kanbento",
+    "tui",
+    "terminal",
+    "opentui"
+  ],
+  "main": "src/app.js",
+  "files": [
+    "src",
+    "LICENSE",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test \"test/*.test.js\""
+  },
+  "engines": {
+    "bun": ">=1.3.14"
+  },
+  "dependencies": {
+    "@opentui/core": "0.9.19",
+    "marked": "18.4.5",
+    "string-width": "9.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
