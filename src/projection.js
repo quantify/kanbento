@@ -1,10 +1,13 @@
-import { mkdir, writeFile, rename } from 'node:fs/promises';
+import { mkdir, writeFile, rename, unlink } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { stages, commitStageId, nextStageId, lanes, laneValue, portfolioTypes, typeDef, vocabTerms, isFlowType } from './manifest.js';
 import { refEdges, refTarget } from './refs.js';
 import { summary } from './kernel.js';
 import { GLYPH, DISPOSITIONS } from './protocol.js';
-import { acBadge, reworkBadge } from './checklist.js';
+import { acBadge, reworkBadge, commentLine } from './checklist.js';
+import { loadFacts, factsStatus, boardFactsLine, renderFacts } from './facts.js';
+import { claimsOn, claimChip } from './pickup.js';
 
 // A file-based projection of board state — the materialized READ model.
 //
@@ -54,7 +57,7 @@ export function loopCeiling(manifest) {
 }
 
 // Render BOARD.md — the focus view. Pure (pass `now` for a deterministic render).
-export function renderBoard(cards, manifest, { now = Date.now(), filter = null } = {}) {
+export function renderBoard(cards, manifest, { now = Date.now(), filter = null, facts = null, claims = null } = {}) {
   const board = manifest.board ?? {};
   const laneDefs = lanes(manifest);
   const loopMax = loopCeiling(manifest);
@@ -73,14 +76,15 @@ export function renderBoard(cards, manifest, { now = Date.now(), filter = null }
   const title = board.name ?? board.id ?? 'board';
   out.push(`# ${title} · board`, '');
   out.push(`> rev ${board.revision ?? 0} · ${cards.length} cards · ${new Date(now).toISOString().slice(0, 16)}Z · read-only, do not edit`, '');
+  if (facts) out.push(boardFactsLine(facts), ''); // only a board with a facts file
 
   // the board, normal flow: intake (top) -> delivery (bottom)
   out.push('## Board', '');
   if (!collapse) {
-    for (const stage of ordered) out.push(...stageSection(stage, byStage, now, laneDefs, loopMax));
+    for (const stage of ordered) out.push(...stageSection(stage, byStage, now, laneDefs, loopMax, claims));
   } else {
     if (preCommit.length) out.push(...collapsedOptions(preCommit, byStage));
-    for (const stage of middle) out.push(...stageSection(stage, byStage, now, laneDefs, loopMax));
+    for (const stage of middle) out.push(...stageSection(stage, byStage, now, laneDefs, loopMax, claims));
     for (const stage of done) out.push(...truncatedDone(stage, byStage, now, laneDefs, loopMax));
   }
 
@@ -232,7 +236,10 @@ export function renderArchive(cards, manifest, { now = Date.now() } = {}) {
     const inDisp = byDisp.get(disp);
     if (!inDisp?.length) continue;
     out.push(`## ${disp} · [${inDisp.length}]`, '');
-    for (const c of [...inDisp].sort((a, b) => ts(b.archived) - ts(a.archived))) out.push('- ' + cardLine(c, null, now, '', loopMax));
+    for (const c of [...inDisp].sort((a, b) => ts(b.archived) - ts(a.archived))) {
+      out.push('- ' + cardLine(c, null, now, '', loopMax));
+      if (c.archiveComment) out.push(`  - ↳ ${commentLine(c.archiveComment)}`); // why it was archived, as given at the freeze
+    }
     out.push('');
   }
   return out.join('\n').replace(/\n+$/, '\n');
@@ -302,19 +309,51 @@ function positionLine(p) {
 
 export async function writeProjection(path, markdown) {
   await mkdir(dirname(path), { recursive: true });
-  const tmp = `${path}.tmp`;
-  await writeFile(tmp, markdown, 'utf8');
-  await rename(tmp, path);
+  // Unique per write: two verbs rendering at once (even two processes with one pid on
+  // a shared volume) must not rename each other's file away. A failed write leaves no
+  // temp file behind.
+  const tmp = `${path}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+  try {
+    await writeFile(tmp, markdown, 'utf8');
+    await rename(tmp, path);
+  } catch (e) {
+    await unlink(tmp).catch(() => {});
+    throw e;
+  }
   return path;
 }
 
 // Fold the board and write BOARD.md plus its derived views (POOL.md / DONE.md, as
 // applicable) — the write-through a consumer calls after any state change.
-export async function materialize(board, path, opts) {
-  const cards = await board.pool();
-  const markdown = renderBoard(cards, board.manifest, opts);
+export async function materialize(board, path, opts = {}) {
+  const events = await board.events(); // one read of the log: the cards and the claim chips
+  const cards = await board.pool(events);
+  // Facts: one read of the facts file (none at all when the board has none) feeds the
+  // BOARD.md pointer line and FACTS.md, both judged for expiry at this render. A file
+  // that cannot be read must not fail the verb whose event is already written: the
+  // BOARD.md line says so instead, and lint reports it.
+  const now = opts.now ?? Date.now();
+  let facts = null;
+  let factsLine = null;
+  try {
+    facts = board.boardDir ? loadFacts(board.boardDir) : null;
+  } catch (e) {
+    factsLine = { unreadable: e.code ?? 'error' };
+  }
+  if (facts) {
+    const status = factsStatus(facts.rows, now);
+    factsLine = { current: status.current.length, expired: status.expired.length };
+  }
+  // The claim chip (§sessions·age) on cards in an active or loop stage: a reading of the
+  // log's session stamps (pickup.js), never a stored field.
+  const claims = claimsOn(events, board.manifest);
+  const markdown = renderBoard(cards, board.manifest, { ...opts, now, claims, ...(factsLine ? { facts: factsLine } : {}) });
   await writeProjection(path, markdown);
   const dir = dirname(path);
+  // FACTS.md exists exactly while there are facts to show; with the file gone (or
+  // unreadable) a left-over view would be stale.
+  if (facts) await writeProjection(join(dir, 'FACTS.md'), renderFacts(facts, board.manifest, { now }));
+  else await unlink(join(dir, 'FACTS.md')).catch(() => {});
   const pool = renderPool(cards, board.manifest, opts);
   const done = renderDone(cards, board.manifest, opts);
   const archive = renderArchive(cards, board.manifest, opts);
@@ -406,7 +445,7 @@ export async function materializeNetwork(host, members, path, opts) {
 // --- display zones -----------------------------------------------------------
 
 // A full stage section (header + cards). Used in BOARD.md's middle and in POOL.md.
-function stageSection(stage, byStage, now, laneDefs = [], loopMax = null) {
+function stageSection(stage, byStage, now, laneDefs = [], loopMax = null, claims = null) {
   const inStage = byStage.get(stage.id) ?? [];
   const count = stage.wip != null ? `${inStage.length}/${stage.wip}` : `${inStage.length}`;
   const glyph = GLYPH[stage.role] ?? '·';
@@ -419,10 +458,10 @@ function stageSection(stage, byStage, now, laneDefs = [], loopMax = null) {
   if (groups) {
     for (const g of groups.order) {
       lines.push(`- **${g.label}** · ${groups.def.axis} · [${g.cards.length}]`); // the swimlane header carries the value
-      for (const c of sortForStage(g.cards, stage)) lines.push('  - ' + cardLine(c, stage, now, '', loopMax));
+      for (const c of sortForStage(g.cards, stage)) lines.push('  - ' + cardLine(c, stage, now, '', loopMax, claims?.get(c.id)));
     }
   } else {
-    for (const c of sortForStage(inStage, stage)) lines.push('- ' + cardLine(c, stage, now, laneLabel(c, laneDefs), loopMax));
+    for (const c of sortForStage(inStage, stage)) lines.push('- ' + cardLine(c, stage, now, laneLabel(c, laneDefs), loopMax, claims?.get(c.id)));
   }
   lines.push('');
   return lines;
@@ -518,7 +557,7 @@ export function truncateTitle(title, max = TITLE_MAX) {
   return g.slice(0, max - 1).join('') + ELLIPSIS; // keep width bounded: (max-1) + the ellipsis
 }
 
-export function cardLine(c, stage, now, laneTag = '', loopMax = null) {
+export function cardLine(c, stage, now, laneTag = '', loopMax = null, claim = null) {
   const parts = [`\`${handle(c)}\``];
   if (c.type) parts.push(c.type); // untyped (e.g. a bare cross-board submission) shows no chip — never the capitalized class name
   parts.push(`"${truncateTitle(summary(c))}"`); // the one-line view bounds the title; the full text stays in `card <ref>`
@@ -534,6 +573,8 @@ export function cardLine(c, stage, now, laneTag = '', loopMax = null) {
   if (ac) flags.push(ac);
   const rework = reworkBadge(c.checklists); // ⟳open — unresolved Rework items right now (⟳ = current, ↺ = history)
   if (rework) flags.push(rework);
+  const held = claimChip(claim, now); // §sessions·age — who has worked an in-flight card, how old its claim is
+  if (held) flags.push(held);
   const refChip = renderRefChip(c.payload?.refs); // all forward edges (raw CURIE; no resolution at render)
   if (refChip) flags.push(refChip);
   if (laneTag) flags.push(laneTag); // the lane value, inline — for flat sections with no swimlane header

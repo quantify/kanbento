@@ -189,12 +189,64 @@ export function refsFromArgs(relPairs) {
   return Object.keys(refs).length ? refs : undefined;
 }
 
+// Every name an edge may carry for a card: the full and 8-character id, the slug,
+// slug@id (either id) and type:slug.
+export function cardSpellings(c) {
+  const short = c.id.slice(0, 8);
+  return [c.id, short, c.slug, c.slug && `${c.slug}@${short}`, c.slug && `${c.slug}@${c.id}`, c.type && c.slug && `${c.type}:${c.slug}`].filter(Boolean);
+}
+
+// One way to turn a name into a card, for every refs mode and for brief. A name
+// answers a card when that card alone goes by it; a name two cards share answers
+// neither and stays the text it is. `deposited`: a pool-deposited card's names -> the
+// record it became (depositAliases); a name some card goes by stays that card's.
+export function cardLookup(cards, deposited = new Map()) {
+  deposited = depositedNames(deposited);
+  const named = new Map();
+  for (const c of cards) for (const s of new Set(cardSpellings(c))) (named.get(s) ?? named.set(s, []).get(s)).push(c);
+  const cardFor = (s) => { const hit = named.get(s); return hit?.length === 1 ? hit[0] : null; };
+  const recordFor = (s) => (named.has(s) ? null : deposited.get(s) ?? null);
+  return {
+    cardFor,
+    recordFor,
+    // the cards a shared name could mean (empty unless two or more answer it)
+    sharing: (s) => (named.get(s)?.length > 1 ? named.get(s) : []),
+    // the names that answer this card and no other
+    namesOf: (c) => new Set(cardSpellings(c).filter((s) => cardFor(s)?.id === c.id)),
+    // a deposited record's old names that no card goes by
+    leftBy: (curie) => new Set([...deposited].filter(([h, r]) => r === curie && !named.has(h)).map(([h]) => h)),
+    // the node a name stands for: its card's id, its deposited record's CURIE, else the name
+    key: (s) => cardFor(s)?.id ?? recordFor(s) ?? s,
+  };
+}
+
+// A deposited card's names from the ones its deposit stored (its full id, its slug,
+// its type:slug): the 8-character id, slug@<8-character id> and slug@<full id> as well,
+// each -> the record. Derived here, at read time; nothing stored changes.
+const FULL_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function depositedNames(deposited) {
+  const byRecord = new Map();
+  for (const [h, curie] of deposited) (byRecord.get(curie) ?? byRecord.set(curie, []).get(curie)).push(h);
+  const out = new Map(deposited);
+  for (const [curie, hs] of byRecord) {
+    const ids = hs.filter((h) => FULL_ID.test(h));
+    const slugs = hs.filter((h) => !FULL_ID.test(h) && !h.includes(':') && !h.includes('@'));
+    for (const id of ids) {
+      const derived = [id.slice(0, 8), ...slugs.flatMap((s) => [`${s}@${id.slice(0, 8)}`, `${s}@${id}`])];
+      for (const n of derived) if (!out.has(n)) out.set(n, curie);
+    }
+  }
+  return out;
+}
+
 // Invert edges: every source (card or record) that points AT `targetCurie`, grouped
 // by relation. PURE over already-loaded { cards, records } (each carrying `refs`).
 // Dedupe: a born-tracked flow card appears both in the store and as a file — drop the
 // record whose identity matches a card's id/identity (the card wins; pure-knowledge
 // records, never on the board, survive as the only source for their edges).
-export function collectBacklinks({ cards = [], records = [] }, targetCurie, { rel, type } = {}) {
+// `aliases`: other stored spellings that name the same target (a pool-deposited card's
+// id, slug, or CURIE now naming its record — depositAliases in kernel.js).
+export function collectBacklinks({ cards = [], records = [] }, targetCurie, { rel, type, aliases } = {}) {
   const cardIdentities = new Set();
   for (const c of cards) { cardIdentities.add(c.id); if (c.identity) cardIdentities.add(c.identity); }
   const groups = new Map();
@@ -203,7 +255,7 @@ export function collectBacklinks({ cards = [], records = [] }, targetCurie, { re
     if (type && src.type !== type) return;
     const seen = new Set();
     for (const e of refEdges(src.refs, { rel })) {
-      if (e.curie !== targetCurie || seen.has(e.rel)) continue;
+      if ((e.curie !== targetCurie && !aliases?.has(e.curie)) || seen.has(e.rel)) continue;
       seen.add(e.rel);
       (groups.get(e.rel) ?? groups.set(e.rel, []).get(e.rel)).push({ kind: src.kind, ref: src.ref, title: src.title, type: src.type, state: src.state });
       total++;
@@ -223,12 +275,14 @@ export function collectBacklinks({ cards = [], records = [] }, targetCurie, { re
 // at them. A high count is a promotion candidate ("worth a record of its own").
 // PURE: "resolved" = some record carries that curie; everything else referenced is
 // frontier. Recurrence here is what turns a dangling guess into an established node.
-export function collectFrontier({ cards = [], records = [] }) {
+// `lookup` (cardLookup): a name one card answers, or a deposited card left behind, is
+// resolved too.
+export function collectFrontier({ cards = [], records = [] }, { lookup } = {}) {
   const have = new Set(records.map((r) => r.curie).filter(Boolean));
   const count = new Map();
   for (const src of [...cards, ...records]) {
     for (const e of refEdges(src.refs)) {
-      if (have.has(e.curie)) continue;
+      if (have.has(e.curie) || lookup?.cardFor(e.curie) || lookup?.recordFor(e.curie)) continue;
       count.set(e.curie, (count.get(e.curie) ?? 0) + 1);
     }
   }
@@ -252,21 +306,31 @@ export function forwardEdges(manifest, refsMap, { rel, type } = {}) {
 // Walk the graph around a CURIE, both directions, to `depth`. Builds adjacency once
 // from every source's edges (a node key is a record's CURIE or a card's id), then
 // BFS over forward (key -> targets) and inverted (targetCurie -> sources) edges.
-// PURE. Returns { start, nodes, edges, label } for the caller to render.
-export function neighborhood({ cards = [], records = [] }, manifest, startCurie, { depth = 2, rel } = {}) {
+// PURE. Returns { start, nodes, edges, label } for the caller to render. `lookup`
+// (cardLookup): a name of a card is that card's node, and a deposited card's old
+// name is its record's, so the walk starts from any name and meets each piece once.
+export function neighborhood({ cards = [], records = [] }, manifest, startCurie, { depth = 2, rel, lookup } = {}) {
+  const node = lookup ? lookup.key : (s) => s;
   const fwd = new Map(); // key -> [{rel, curie}]
   const inv = new Map(); // targetCurie -> [{key, rel}]
   const label = new Map(); // key -> {kind, title, type}
-  const addNode = (key, meta, refs) => {
+  const addNode = (key, meta, refs, merge = false) => {
     if (!key) return;
-    label.set(key, meta);
-    const edges = refEdges(refs, { rel });
-    fwd.set(key, edges);
+    if (!merge) label.set(key, meta);
+    const edges = refEdges(refs, { rel }).map((e) => ({ rel: e.rel, curie: node(e.curie) }));
+    fwd.set(key, merge ? [...(fwd.get(key) ?? []), ...edges] : edges);
     for (const e of edges) (inv.get(e.curie) ?? inv.set(e.curie, []).get(e.curie)).push({ key, rel: e.rel });
   };
   for (const c of cards) addNode(c.id, { kind: 'card', title: summary(c), type: c.type }, c.refs);
-  for (const r of records) addNode(r.curie, { kind: 'record', title: r.title, type: r.type }, r.refs);
+  // with a lookup, a born-tracked card's own file is the card (as in collectBacklinks),
+  // and a record whose CURIE a card answers (a hand-written file under the card's
+  // type:slug) shares that card's node, so its edges stay in the walk
+  const cardIdentities = new Set(lookup ? cards.flatMap((c) => [c.id, c.identity]).filter(Boolean) : []);
+  const keyed = records.filter((r) => !cardIdentities.has(r.identity)).map((r) => [r, r.curie && node(r.curie)]);
+  for (const [r, key] of keyed) if (key === r.curie) addNode(key, { kind: 'record', title: r.title, type: r.type }, r.refs);
+  for (const [r, key] of keyed) if (key !== r.curie) addNode(key, { kind: 'record', title: r.title, type: r.type }, r.refs, true);
 
+  startCurie = node(startCurie);
   const visited = new Set([startCurie]);
   const edges = [];
   let frontier = [startCurie];

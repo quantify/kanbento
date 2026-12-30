@@ -2,7 +2,7 @@ import { join, basename, isAbsolute, normalize, resolve, sep } from 'node:path';
 import { readFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { kanbentoHome } from './boards.js';
-import { HARNESS_PROFILES, HARNESS_TOOL_GRAMMAR } from './harness-profiles.js';
+import { HARNESS_PROFILES, HARNESS_TOOL_GRAMMAR, HARNESS_INVOKE, resolveHarness } from './harness-profiles.js';
 
 // The RUNNER-COMMAND seam — how kanbento turns a prompt into a harness invocation.
 // One runner, three triggers: hand (`do --exec`), clock (`schedule --fire`), CI.
@@ -11,16 +11,18 @@ import { HARNESS_PROFILES, HARNESS_TOOL_GRAMMAR } from './harness-profiles.js';
 // read, grant resolution, shell assembly, and (rung 3) the OS sandbox wrap that
 // contains the whole harness process via @anthropic-ai/sandbox-runtime.
 
-// The harness flag grammar lives HERE, in one named constant — never scattered
-// through logic. A config.json without a `runner` key gets this default FOR
-// SCHEDULE (the deployed harness, Claude Code, works out of the box); `do --exec`
-// deliberately has NO default — the harness is named explicitly (flag/env/config).
+// The harness flag grammar lives in the invocation registry (HARNESS_INVOKE,
+// harness-profiles.js) — one row per harness, never scattered through logic. A
+// config.json without a `runner` key gets the RESOLVED harness's row FOR SCHEDULE
+// (claude by default, grok when KANBENTO_HARNESS / config `harness` / detection
+// says so — the deployed harness works out of the box); `do --exec` deliberately
+// has NO default — the harness is named explicitly (flag/env/config).
 // Placeholders: {prompt}, {model}, {tools} (tools rendered per the resolved
 // harness's grant grammar — comma-joined for claude, repeated --allow for grok;
-// see renderToolGrant). The prompt
-// sits BEFORE --allowedTools: that flag is VARIADIC in the claude CLI, so a
-// trailing positional prompt would be swallowed as another tool name.
-export const DEFAULT_RUNNER_TEMPLATE = 'claude -p {prompt} --model {model} --allowedTools {tools}';
+// see renderToolGrant). The prompt sits BEFORE --allowedTools: that flag is
+// VARIADIC in the claude CLI, so a trailing positional prompt would be swallowed
+// as another tool name.
+export const DEFAULT_RUNNER_TEMPLATE = HARNESS_INVOKE.claude.runner;
 
 // Read ~/.kanbento/config.json (under KANBENTO_HOME). Returns {} when absent or
 // unreadable — every consumer defaults from there.
@@ -32,9 +34,12 @@ export async function readConfig() {
   }
 }
 
-// The runner TEMPLATE: an explicit config.json `runner` string, else the default template.
-export function runnerTemplate(cfg) {
-  return typeof cfg.runner === 'string' ? cfg.runner : DEFAULT_RUNNER_TEMPLATE;
+// The runner TEMPLATE: an explicit config.json `runner` string, else the resolved
+// harness's registry row (a `runner` string is the escape hatch for a harness the
+// registry doesn't know, or a custom flag set).
+export function runnerTemplate(cfg, env = process.env) {
+  if (typeof cfg.runner === 'string') return cfg.runner;
+  return HARNESS_INVOKE[resolveHarness({ env, config: cfg }).name].runner;
 }
 
 // The `do --exec` template — EXPLICIT, no detection, no PATH probing, no claude
@@ -46,8 +51,11 @@ export async function resolveExecTemplate(flagValue = null) {
   if (process.env.KANBENTO_RUNNER) return process.env.KANBENTO_RUNNER;
   const cfg = await readConfig();
   if (typeof cfg.runner === 'string') return cfg.runner;
+  // The hint names the harness the ladder WOULD pick (its bare `<bin> -p`) — an
+  // explicit ask is still required: an implicit harness would be a silent grant.
+  const bin = HARNESS_INVOKE[resolveHarness({ config: cfg }).name].runner.split(/\s+/)[0];
   throw new Error(
-    'do --exec: no harness command — pass one (--exec "claude -p"), set KANBENTO_RUNNER, or set `runner` in ~/.kanbento/config.json',
+    `do --exec: no harness command — pass one (--exec "${bin} -p"), set KANBENTO_RUNNER, or set \`runner\` in ~/.kanbento/config.json`,
   );
 }
 

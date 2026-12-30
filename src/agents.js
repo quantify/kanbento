@@ -1,8 +1,8 @@
 import { stages, isFlowType, portfolioTypes } from './manifest.js';
 import { scopeDecl } from './scope.js';
 import { expandedRelations } from './refs.js';
-import { boardRepertoire } from './collaborate.js';
 import { GLYPH, ROLE_MEANING } from './protocol.js';
+import { entryLabel } from './hooks.js';
 
 // Render the board's operating guide (AGENTS.md) — a compile target.
 //
@@ -18,6 +18,9 @@ export function renderAgents(manifest, { cli = 'kanbento', verbs = [], hasVendor
   const rolesUsed = [...new Set(st.map((s) => s.role).filter((r) => GLYPH[r]))];
   const commit = st.find((s) => s.role === 'commit');
   const done = st.find((s) => s.role === 'done');
+  // Pickup: only a board with work in flight (an active or loop stage) has a holder —
+  // the legend's chip entry and the pickup step appear together, or not at all.
+  const inFlight = st.some((s) => s.role === 'active' || s.role === 'loop');
 
   const out = [];
   out.push(`# ${board.name ?? board.id ?? 'Board'} — operating guide`);
@@ -36,7 +39,8 @@ export function renderAgents(manifest, { cli = 'kanbento', verbs = [], hasVendor
   out.push('## Legend');
   out.push('');
   for (const r of rolesUsed) out.push(`- \`${GLYPH[r]} ${r}\` — ${ROLE_MEANING[r]}`);
-  out.push('- `[3]` count · `[1/2]` count / WIP · `↳abc12345` parent (lineage) · `↺2` loop-edge rounds (boards that declare a loop flow) · `⟳N` open Rework · `🔗` bound doc · `⛔` blocked · `@scope` product scope (no chip = unscoped) · `→rel=target` ref · bare = about');
+  const chip = inFlight ? ' · `§3·2d` sessions that have worked an in-flight card, and the age of its latest session-stamped event (the claim)' : '';
+  out.push('- `[3]` count · `[1/2]` count / WIP · `↳abc12345` parent (lineage) · `↺2` loop-edge rounds (boards that declare a loop flow) · `☑3/5` Acceptance Criteria done / total · `⟳N` open Rework' + chip + ' · `🔗` bound doc · `⛔` blocked · `@scope` product scope (no chip = unscoped) · `→rel=target` ref · bare = about');
   out.push('');
 
   out.push('## This board');
@@ -77,16 +81,6 @@ export function renderAgents(manifest, { cli = 'kanbento', verbs = [], hasVendor
         .join(' · ')} — typed edges; connect with \`link <from> <rel> <to>\`.`,
     );
   }
-  const repertoire = boardRepertoire(manifest);
-  const patterns = Object.entries(repertoire);
-  if (patterns.length) {
-    out.push('');
-    const games = patterns.map(([pat, e]) => `\`${pat}\`${e.agreement ? ` — agreement \`${e.agreement}\`` : ''}`).join(' · ');
-    const pick = patterns.length > 1 ? ' Invocation picks the game (`act --protocol <pattern>`); the opening move records the choice.' : '';
-    out.push(
-      `Protocol repertoire (how roles collaborate): ${games}.${pick} The BSPL moves live in the agreement doc; enact them with \`act <card> <Move>\`, read the enactment with \`workspace <card>\`.`,
-    );
-  }
   const scope = scopeDecl(manifest);
   if (scope) {
     out.push('');
@@ -116,7 +110,7 @@ export function renderAgents(manifest, { cli = 'kanbento', verbs = [], hasVendor
     let line = `- \`${GLYPH[s.role] ?? '·'} ${s.id}\` · ${s.role}`;
     if (s.wip != null) line += ` · WIP ${s.wip}`;
     const crit = (c) => (Array.isArray(c) && c.length ? c.map((x) => (Array.isArray(x) ? `${String(x[0]).toUpperCase()} ${x[1]}` : x)).join('; ') : null);
-    if (crit(s.entry)) line += ` — ${s.role === 'done' ? 'Done' : 'Ready'}: ${crit(s.entry)}`; // done's entry gate is the DoD
+    if (crit(s.entry)) line += ` — ${entryLabel(s) === 'DoD' ? 'Done' : 'Ready'}: ${crit(s.entry)}`; // done's entry gate is the DoD
     if (crit(s.exit)) line += ` — Done: ${crit(s.exit)}`;
     if (s.agreement) line += ` — agreement \`${s.agreement}\``;
     out.push(line);
@@ -145,10 +139,32 @@ export function renderAgents(manifest, { cli = 'kanbento', verbs = [], hasVendor
 
   out.push('## How to operate');
   out.push('');
-  out.push('1. **Orient** — read `BOARD.md` for live state, then decide what to act on yourself: weigh the goal, dependencies, and WIP. The board shows state; the call is yours.');
+  const brief = inFlight && verbs.some((v) => v.name === 'brief');
+  out.push(`1. **Orient** — read \`BOARD.md\` for live state, then decide what to act on yourself: weigh the goal, dependencies, and WIP. The board shows state; the call is yours.${brief ? ' Whenever you take a card up, run `brief <ref>` first: who holds it, since when, what it has been through, and what is recorded on it — every checklist with its open items, its links both ways, where its doc is.' : ''}`);
   out.push('2. **Finish first** — generally clear, unblock, or review work already in flight before pulling new from the pool (a Kanban default — apply it with judgment).');
   out.push('3. **Respect the gates** — pull only into free WIP; a stage\'s Ready (DoR) and Done (DoD) criteria are judged independently on entry/exit.');
   out.push('4. **Re-read after acting** — a verb changes `BOARD.md`; refresh before the next move.');
+  out.push(`5. **Say why** — a verb marked \`[-m, --comment <text>]\` stores the comment on the event it writes, like a commit message. Write the reason or the evidence (the test that proves a criterion, the finding behind an un-tick), never a restatement of the event ("moving to done"). Un-check and retract require one; \`card <ref> --history\` reads them back.${sayWhyRefused(verbs)}`);
+  let step = 5;
+  if (verbs.some((v) => v.name === 'fact')) {
+    step += 1;
+    out.push('6. **Record facts, not numbers in prose** — when you observe a count, a status or a reading that a later session will want again, record it: `fact <subject> key=value -m "<how it was read>"`. Prose keeps the why; the fact keeps the value, its age and its history. A correction is a later row.');
+    out.push('   Reuse a key: `fact` with no subject lists what is due, then the keys in use. A key\'s first row declares it — `--new --ttl <d>`, dotted lowercase (`pool.depth`) — and later rows inherit its TTL. The TTL is how long the reading can be trusted before it should be read again (`1d` for a nightly status, `7d` for a weekly count); `never` only for what cannot change.');
+    out.push('   Cite it: when you write a number that is also a fact, put the citation `fact` prints beside it, in backticks — "209 options (`board:web#pool.depth`)". To follow one, paste it: `fact board:web#pool.depth` gives the value now, its history and where else it is cited.');
+  }
+  if (verbs.some((v) => v.name === 'sql')) {
+    const n = (step += 1);
+    out.push(`${n}. **Search to find, sql to count and compare** — \`search <terms>\` finds the card, record or doc that says something; \`sql "<query>"\` answers how many, which exactly and how it moved, in one read-only query over stages, cards, events, checklist items, links, records, facts and citations. \`sql\` alone lists the tables, their columns and example queries.`);
+  }
+  if (inFlight) {
+    step += 1;
+    out.push(`${step}. **Read the pickup** — a card in flight is held by the session behind its latest session-stamped event. A write to a card another session holds prints one line, \`↪ another session (claude) held this, 5d ago — kanbento brief <ref>\`; your write makes you the holder, so it prints once, and a call outside any harness gets none.${brief ? ' `brief <ref>` gives the claim, work and scope, then the lists, links and doc, and writes nothing.' : ''} Nothing is refused. The move is yours:`);
+    out.push('   - claim minutes old: leave it, someone is on it');
+    out.push('   - stale claim, scope as committed: continue');
+    out.push('   - scope grown, repeated handoffs: split it, or promote it to an initiative');
+    out.push('   - scope narrow, repeated handoffs: the problem is hard; block with the question, do not split');
+    out.push('   - waiting on someone: block');
+  }
 
   out.push('');
   out.push('## Changing the board');
@@ -156,4 +172,12 @@ export function renderAgents(manifest, { cli = 'kanbento', verbs = [], hasVendor
   out.push('Changing the structure (stages, WIP, gates) is a *meta* action, not a plain file edit — in-flight cards must be reconciled. Add structure when the flow earns it. See `.kanbento/EVOLVING.md`.');
 
   return out.join('\n').replace(/\n+$/, '\n');
+}
+
+// The verbs that change something yet refuse the flag, named from the command
+// definitions; each refusal names where the why goes instead.
+function sayWhyRefused(verbs) {
+  const names = verbs.filter((v) => v.refusesComment).map((v) => `\`${v.name}\``);
+  if (!names.length) return '';
+  return ` ${names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names.at(-1)}` : names[0]} refuse it and say where the why goes instead.`;
 }

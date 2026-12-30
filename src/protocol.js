@@ -4,8 +4,6 @@
 // open (custom stage ids, card types, payload fields, policy keys). Small closed
 // core, open everywhere else.
 
-import { CORE_PATTERNS } from './collaborate.js';
-
 export const ROLES = [
   { role: 'options', glyph: '○', meaning: 'uncommitted, discardable — the inbox / pool, left of the commitment point' },
   { role: 'commit', glyph: '◆', meaning: 'the commitment point; its entry gate is the Definition of Ready' },
@@ -57,6 +55,9 @@ export function renderSchema() {
   out.push('');
   out.push('archive dispositions  (archive <card> <stage>):   freeze at a stage (gated); disposition is derived from its role + frozen as an invariant');
   for (const d of DISPOSITIONS) out.push(`  ${d.disposition.padEnd(9)} ${d.meaning}  (role: ${d.roles.join('/')})`);
+  out.push('the other exits  (no disposition — the card is not frozen, it leaves the projection or stays):');
+  out.push('  merge <from> <into>   a duplicate folds into the survivor and leaves the board');
+  out.push("  deposit <card>        the card's content becomes a record; derived from the stage's role: options → it owed nothing, the card leaves the board and the record continues it (same id); done → it delivered, the card stays and points at a new record; commit/active/loop → refused (finish it or return it to the pool)");
   out.push('');
   out.push('skeleton (JSON or YAML; ? = optional):');
   out.push('  manifestVersion: "1.0"');
@@ -74,7 +75,6 @@ export function renderSchema() {
   out.push('               externalKey: ["source","key"]   # an overlay constraint: instances must carry the natural key — capture REQUIRES --key (scoped by --source) — unique per board (best-effort); kanbento_id stays the primary key, and the natural key resolves to it (the sync/dedup seam). v1 supports only this compound — field pointers beyond the intake compound land later. Body-less: lives in the log, not in frontmatter');
   out.push('  relations[]?: { id, inverse?, symmetric?, range?, cardinality? }   # typed edges (a link is a reference-valued property). A READ+VALIDATE overlay on the stored forward edge: inverse/symmetric are derived at read; open by default, advisory when declared, reject undeclared only under strict');
   out.push('  relationVocabularies?: { <ns>: [{ id, inverse?, ... }] }   # namespaced relation sets -> dotted ids (epistemic.supports); the namespace is provenance, so vocabularies share without collision; a bare name resolves to its vocabulary when unambiguous');
-  out.push(`  protocol?: { <pattern>: { agreement }, … }   # the COLLABORATE repertoire — a MAP keyed by pattern name (the games this board knows; core: ${CORE_PATTERNS.join(', ')}). OPEN + advisory like relationVocabularies — an unknown pattern key is allowed, only policies.protocol:strict rejects keys outside the core. Each entry's agreement refs the doc that declares the moves (roles/key/in-out adornments). Invocation picks the game (\`act --protocol <pattern>\`, or the sole entry); the opening move stamps the choice so each enactment is self-describing; enacted with \`act\`, projected with \`workspace\``);
   out.push('  cardSchema?: { core[], payload }             # invariant core + open payload (legacy: cardSchema.types name list)');
   out.push('  policies?: { wip, pull, ... }               # prose-first; codify a rule under pressure');
   out.push('  features?: { slugify?, ... }                # tool-behavior flags, not process policy (slugify: true -> heuristic slug at capture; default: id-led until the semantic slug lands)');

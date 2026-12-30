@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { dirname, resolve as pathResolve } from 'node:path';
 import { readFile } from 'node:fs/promises';
 import { EventEmitter } from 'node:events';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { slugify, titleSlug, explicitSlug } from './slug.js';
 import {
   loadManifest,
@@ -21,16 +22,17 @@ import {
   stages,
 } from './manifest.js';
 import { dispositionForRole } from './protocol.js';
+import { addPosition, itemPosition } from './checklist.js';
 import { checkRelationStrict, refEdges, parseCurie, resolveRelKey, expandedRelations } from './refs.js';
-import { attemptFor, foldEnactments, moveDef as protocolMoveDef, isOpener as protocolMoveIsOpener } from './collaborate.js';
-import { matchingHooks, runEvaluator, execCommand, stageContract, gateChecklistItems, isForward as isForwardMove } from './hooks.js';
+import { matchingHooks, runEvaluator, execCommand, defaultJudge, stageContract, gateChecklistItems, legacyGateText, isForward as isForwardMove } from './hooks.js';
 import { compile, diffCompiled, isEmptyChangeset, reconcileMoves } from './compile.js';
 
 // Board context derivation lives in boards.js (with resolution + the registry it reads);
 // re-exported here so it sits on the kernel's public surface — a transport asks the kernel.
 export { boardEnv } from './boards.js';
 
-const DEFAULT_INVOKER = 'claude -p "$KANBENTO_PROMPT"'; // the run engine's doer; pluggable via manifest.runInvoker
+// The run engine's doer defaults to the resolved harness's one-shot (defaultJudge,
+// hooks.js — claude -p / grok -p); pluggable via manifest.runInvoker.
 const WORKTREE_CAP = 100; // max stamped paths per event; the rest fold into an overflow count
 
 // The dirty set of a card's most recent worktree stamp — the baseline a new stamp
@@ -67,6 +69,7 @@ function lastProcedureInvokedDirty(events, curie) {
 const KNOWN_EVENTS = new Set([
   'ItemCaptured', 'CardTransitioned', 'CardBound', 'CardLinked', 'CardUnlinked', 'CardSlugged', 'CardRetitled', 'CardArchived', 'CardsMerged',
   'CardScoped',
+  'CardDeposited',
   'ChecklistItemAdded', 'ChecklistItemChecked', 'ChecklistItemUnchecked', 'ChecklistItemRetracted',
   'StructureMutated', 'HookEvaluated', 'RunStarted', 'RunEnded', 'MemberJoined', 'MemberLeft', 'ProcedureInvoked', 'WatchSet', 'WatchCleared',
   'MoveActed', 'RecordGraduated', 'Elaborated',
@@ -105,7 +108,7 @@ function rethrowAsVerb(err, fromVerb, toVerb) {
 // any command. `before` evaluators return a verdict that can veto; `after` ones
 // react. The fold replays history without re-firing evaluators.
 
-export async function openBoard({ manifest: manifestArg, manifestPath, log, boardDir, observe, identify }) {
+export async function openBoard({ manifest: manifestArg, manifestPath, log, boardDir, observe, identify, session, comment }) {
   const manifest = manifestArg ?? (await loadManifest(manifestPath));
 
   // --- principal stamp -------------------------------------------------------
@@ -116,25 +119,57 @@ export async function openBoard({ manifest: manifestArg, manifestPath, log, boar
   // stamped on every append, hook verdicts included. No identity → no field
   // (byte-identical to before). Fail-soft: attribution is context, never worth
   // failing a verb for.
-  if (identify) {
+  //
+  // `session` ({ id, harness }, read from the harness env by the caller) is WHICH
+  // sitting wrote the event — the join key for sessions per card and handoffs.
+  // Outside any harness it is absent and so is the field.
+  if (identify || session) {
     const base = log;
     let observedPrincipal; // undefined = not yet observed; null = observed nothing
     const principal = async () => {
       if (observedPrincipal === undefined) {
         try {
-          observedPrincipal = (await identify()) ?? null;
+          observedPrincipal = (identify && (await identify())) ?? null;
         } catch {
           observedPrincipal = null;
         }
       }
-      return observedPrincipal ? { principal: observedPrincipal } : {};
+      return { ...(observedPrincipal ? { principal: observedPrincipal } : {}), ...(session?.id ? { session } : {}) };
     };
     log = {
       read: () => base.read(),
-      append: async (event) => base.append({ ...event, ...(await principal()) }),
+      // Stamped IN PLACE: a verb that folds its own just-minted event back into the card
+      // it returns (`rebuild([...events, event])`) then names the same author a later
+      // read does. Same key order as a spread, so the stored line is unchanged.
+      append: async (event) => base.append(Object.assign(event, await principal())),
       describe: () => base.describe?.(),
     };
   }
+  // --- action comment ----------------------------------------------------------
+
+  // A commit message for the board: the WHY of the action this board serves (the CLI
+  // opens one board per invocation, so one --comment covers the verb the person typed).
+  // envelope() is spread at every verb's mint site in place of causeFromEnv(), so the
+  // comment rides every event the action writes. Machinery that FOLLOWS from an action
+  // (the gate checklist a forward move seeds, the move an archive makes on its way)
+  // runs under quietly() and carries none; hook verdicts never spread the envelope. No
+  // comment -> no field (byte-identical to before).
+  comment = typeof comment === 'string' && comment.trim() ? comment.trim() : null;
+  const machinery = new AsyncLocalStorage();
+  let commented = 0; // events this board stamped — lets a transport say a comment found nothing to ride
+  const currentComment = () => (machinery.getStore() ? null : comment);
+  const envelope = () => {
+    const c = currentComment();
+    if (!c) return causeFromEnv();
+    commented++;
+    return { ...causeFromEnv(), comment: c };
+  };
+  const quietly = (fn) => machinery.run(true, fn);
+  // Un-check and retract contradict an earlier state: the comment IS the finding.
+  const requireComment = (what) => {
+    if (!currentComment()) throw new Error(`checklist: ${what} needs a comment — say why with --comment <text> (-m): the finding or evidence behind it`);
+  };
+
   // The slugify feature flag (features.slugify): heuristic slugs are OFF by default — a
   // card stays slugless (id-led handle, id-named docs) until an explicit --slug or
   // the semantic CardSlugged lands. `slugify: true` restores derived-at-capture.
@@ -342,7 +377,7 @@ export async function openBoard({ manifest: manifestArg, manifestPath, log, boar
       ...(lane ? { lane } : {}),
       ...(idempotencyKey ? { idempotencyKey } : {}),
       ...(payload ? { payload } : {}),
-      ...causeFromEnv(),
+      ...envelope(),
       ...worktree,
     };
 
@@ -420,7 +455,7 @@ export async function openBoard({ manifest: manifestArg, manifestPath, log, boar
       to: toStageId,
       via: edge ? edge.kind : 'forward',
       ...(loop ? { loop: true } : {}),
-      ...causeFromEnv(),
+      ...envelope(),
       ...worktree,
     };
 
@@ -429,9 +464,9 @@ export async function openBoard({ manifest: manifestArg, manifestPath, log, boar
     await log.append(event);
     // Seed the landed stage's gate checklist AFTER the transition lands (a declared-hook veto
     // never reaches here). Forward-only; loop-back / return re-entries do not seed.
-    // checklistWrite text-dedup keeps re-entry idempotent.
+    // seedStageGate's text-dedup keeps re-entry idempotent.
     if (isForwardMove(manifest, from, toStageId)) {
-      await seedStageGate(card.id, toStageId, { by });
+      await quietly(() => seedStageGate(card.id, toStageId, { by })); // machinery: the move's comment stays on the move
     }
     const updated = rebuild(await log.read()).get(card.id);
     bus.emit('transitioned', { card: updated, warnings });
@@ -439,9 +474,9 @@ export async function openBoard({ manifest: manifestArg, manifestPath, log, boar
     return { card: updated, warnings, loop };
   }
 
-  // Inject `"${stageId} gate"` from the stage's entry (DoR) + exit (DoD) criteria.
-  // No-op when the stage has no criteria, or every item is already present (re-entry).
-  // Preserves any already-ticked done state on re-seed so self-assessment ticks survive.
+  // Inject `"${stageId} gate"` from the stage's entry (DoR; DoD on a done-role stage) + exit
+  // (DoD) criteria. No-op when the stage has no criteria, or every item is already present
+  // (re-entry). Preserves any already-ticked done state on re-seed so self-assessment ticks survive.
   async function seedStageGate(cardId, stageId, { by = 'agent' } = {}) {
     const gate = gateChecklistItems(manifest, stageId, boardDir);
     if (!gate) return;
@@ -449,7 +484,11 @@ export async function openBoard({ manifest: manifestArg, manifestPath, log, boar
     if (!card) return;
     const stored = card.checklists?.[gate.listName] ?? [];
     const have = new Set(stored.map((it) => it.text));
-    const newcomers = gate.items.filter((it) => !have.has(it.text));
+    // A done stage's entry criteria used to seed as `DoR:`; a card already carrying that text
+    // holds the criterion — its old item stands (append-only), no `DoD:` twin is added.
+    const stage = stageById(manifest, stageId);
+    const present = (t) => have.has(t) || have.has(legacyGateText(stage, t));
+    const newcomers = gate.items.filter((it) => !present(it.text));
     if (!newcomers.length) return; // idempotent: nothing new to append
     // checklistWrite is whole-list + append-only: restate stored (keep done), then append.
     const desired = [...stored.map((it) => ({ text: it.text, done: !!it.done })), ...newcomers];
@@ -485,7 +524,7 @@ export async function openBoard({ manifest: manifestArg, manifestPath, log, boar
     if (!card) throw new Error(`bind: card "${cardRef}" not found`);
     assertLive(card, 'bind');
     const worktree = await worktreeStamp(events, card.id, {});
-    const event = { type: 'CardBound', eventId: randomUUID(), cardId: card.id, at: now(), by, path, identity: card.id, ...causeFromEnv(), ...worktree };
+    const event = { type: 'CardBound', eventId: randomUUID(), cardId: card.id, at: now(), by, path, identity: card.id, ...envelope(), ...worktree };
     await log.append(event);
     bus.emit('bound', { card: card.id, path });
     return rebuild([...events, event]).get(card.id);
@@ -519,7 +558,7 @@ export async function openBoard({ manifest: manifestArg, manifestPath, log, boar
     }
     const strictErr = checkRelationStrict(manifest, rel, targetType, (from.payload?.refs?.[rel] ?? []).length);
     if (strictErr) throw new Error(`link: ${strictErr}`);
-    const event = { type: 'CardLinked', eventId: randomUUID(), cardId: from.id, at: now(), by, rel, target, ...causeFromEnv() };
+    const event = { type: 'CardLinked', eventId: randomUUID(), cardId: from.id, at: now(), by, rel, target, ...envelope() };
     await log.append(event);
     bus.emit('linked', { card: from.id, rel, target });
     return { card: rebuild([...events, event]).get(from.id), from, to, rel, target };
@@ -566,7 +605,7 @@ export async function openBoard({ manifest: manifestArg, manifestPath, log, boar
     if (!hit) {
       return { card: from, from, rel, target: target ?? String(toRef), removed: false }; // absent edge — honest no-op
     }
-    const event = { type: 'CardUnlinked', eventId: randomUUID(), cardId: from.id, at: now(), by, rel, target: hit, ...causeFromEnv() };
+    const event = { type: 'CardUnlinked', eventId: randomUUID(), cardId: from.id, at: now(), by, rel, target: hit, ...envelope() };
     await log.append(event);
     bus.emit('unlinked', { card: from.id, rel, target: hit });
     return { card: rebuild([...events, event]).get(from.id), from, rel, target: hit, removed: true };
@@ -619,30 +658,42 @@ export async function openBoard({ manifest: manifestArg, manifestPath, log, boar
       if (d.done && !ex.done) derived.push({ type: 'ChecklistItemChecked', list, index: ex.index });
       // no ChecklistItemUnchecked from whole-text — preserve done-state on restate
     }
-    // New items: append after the stored tail, keeping submission order.
+    // New items: append after the stored tail, keeping submission order. A newcomer's
+    // tick carries its text: an overlapping write may have taken nextIndex first, and
+    // the fold then places this add at the end of the list, not at nextIndex.
     let nextIndex = stored.length;
     for (const d of desired) {
       if (storedByText.has(d.text)) continue;
       derived.push({ type: 'ChecklistItemAdded', list, index: nextIndex, text: d.text });
-      if (d.done) derived.push({ type: 'ChecklistItemChecked', list, index: nextIndex });
+      if (d.done) derived.push({ type: 'ChecklistItemChecked', list, index: nextIndex, text: d.text });
       nextIndex++;
     }
     const out = [];
     for (const d of derived) {
-      const event = { ...d, eventId: randomUUID(), cardId: card.id, at: now(), by, ...causeFromEnv() };
+      const event = { ...d, eventId: randomUUID(), cardId: card.id, at: now(), by, ...envelope() };
       await log.append(event);
       events.push(event);
       out.push(event);
     }
     bus.emit('checklist', { card: card.id, list, derived: out.length });
-    return { card: rebuild(events).get(card.id), list, events: out };
+    // The card from a fresh read: an overlapping write may have appended in between,
+    // and the confirmation shows where these items really landed. A merge or pool
+    // deposit landing in between takes the card out of that read; the write still
+    // happened, so it then confirms from its own read plus its appended events.
+    const fresh = out.length ? rebuild(await log.read()).get(card.id) : undefined;
+    return { card: fresh ?? rebuild(events).get(card.id), list, events: out };
   }
 
   // Single-item toggle by stable (0-based) index — merge-safe (two actors toggling
   // different indices compose cleanly). Idempotent: toggling to the state it already
-  // holds is an honest no-op (changed:false), not a throw. Retracted items still
-  // accept toggle (done flag is independent history; open counts ignore retracted).
-  async function checklistToggle(cardRef, list, index, done, { by = 'agent' } = {}) {
+  // holds is an honest no-op (changed:false), not a throw. One exception: an explicit
+  // re-tick of one item (`confirm`, the CLI's `--check <n>`) that carries a comment is
+  // a CONFIRMATION — a judge verifying a tick someone else made records its evidence —
+  // written as an ordinary ChecklistItemChecked (no extra field; the fold's done state
+  // is unchanged, and the history reader names it "re-checked"). A bulk `--check-all`,
+  // or an un-check of an open item, stays a no-op even with a comment. Retracted items
+  // still accept toggle (done flag is independent history; open counts ignore retracted).
+  async function checklistToggle(cardRef, list, index, done, { by = 'agent', confirm = false } = {}) {
     list = String(list ?? '').trim();
     const events = await log.read();
     const card = resolveCard(rebuild(events), cardRef);
@@ -653,11 +704,13 @@ export async function openBoard({ manifest: manifestArg, manifestPath, log, boar
     if (!Number.isInteger(index) || index < 0 || index >= items.length) {
       throw new Error(`checklist: "${list}" has no item at position ${index + 1} (1..${items.length})`);
     }
-    if (items[index].done === done) return { card, list, index, changed: false };
-    const event = { type: done ? 'ChecklistItemChecked' : 'ChecklistItemUnchecked', eventId: randomUUID(), cardId: card.id, at: now(), by, list, index, ...causeFromEnv() };
+    if (!done) requireComment('an uncheck');
+    const confirmed = items[index].done === done;
+    if (confirmed && !(done && confirm && currentComment())) return { card, list, index, changed: false };
+    const event = { type: done ? 'ChecklistItemChecked' : 'ChecklistItemUnchecked', eventId: randomUUID(), cardId: card.id, at: now(), by, list, index, ...envelope() };
     await log.append(event);
     bus.emit('checklist', { card: card.id, list, index });
-    return { card: rebuild([...events, event]).get(card.id), list, index, changed: true };
+    return { card: rebuild([...events, event]).get(card.id), list, index, changed: true, ...(confirmed ? { confirmed: true } : {}) };
   }
 
   // Discard an item by stable (0-based) index — append-only. The discard form of the
@@ -675,8 +728,9 @@ export async function openBoard({ manifest: manifestArg, manifestPath, log, boar
     if (!Number.isInteger(index) || index < 0 || index >= items.length) {
       throw new Error(`checklist: "${list}" has no item at position ${index + 1} (1..${items.length})`);
     }
+    requireComment('a retract');
     if (items[index].retracted) return { card, list, index, changed: false };
-    const event = { type: 'ChecklistItemRetracted', eventId: randomUUID(), cardId: card.id, at: now(), by, list, index, ...causeFromEnv() };
+    const event = { type: 'ChecklistItemRetracted', eventId: randomUUID(), cardId: card.id, at: now(), by, list, index, ...envelope() };
     await log.append(event);
     bus.emit('checklist', { card: card.id, list, index, retracted: true });
     return { card: rebuild([...events, event]).get(card.id), list, index, changed: true };
@@ -713,7 +767,7 @@ export async function openBoard({ manifest: manifestArg, manifestPath, log, boar
       type: 'CardSlugged', eventId: randomUUID(), cardId: card.id, at: now(), by, slug: newSlug,
       ...(path ? { path } : {}),
       ...(pinned ? { pinned: true } : {}),
-      ...causeFromEnv(),
+      ...envelope(),
     };
     await log.append(event);
     bus.emit('slugged', { card: card.id, slug: newSlug });
@@ -737,7 +791,7 @@ export async function openBoard({ manifest: manifestArg, manifestPath, log, boar
     const event = {
       type: 'CardRetitled', eventId: randomUUID(), cardId: card.id, at: now(), by, title,
       ...(pinned ? { pinned: true } : {}),
-      ...causeFromEnv(),
+      ...envelope(),
     };
     await log.append(event);
     return rebuild([...events, event]).get(card.id);
@@ -762,7 +816,7 @@ export async function openBoard({ manifest: manifestArg, manifestPath, log, boar
       type: 'CardScoped', eventId: randomUUID(), cardId: card.id, at: now(), by,
       scope: next, from: card.scope ?? null,
       ...(path ? { path } : {}),
-      ...causeFromEnv(),
+      ...envelope(),
     };
     await log.append(event);
     bus.emit('scoped', { card: card.id, scope: next, path });
@@ -793,13 +847,13 @@ export async function openBoard({ manifest: manifestArg, manifestPath, log, boar
     // Re-label transition failures so archive callers see `archive:`, not the inner verb.
     if (card.state !== stage.id) {
       try {
-        ({ card } = await transition(cardRef, stage.id, { by }));
+        ({ card } = await quietly(() => transition(cardRef, stage.id, { by }))); // the comment explains the archive, not the move on its way
       } catch (err) {
         rethrowAsVerb(err, 'transition', 'archive');
       }
     }
 
-    const event = { type: 'CardArchived', eventId: randomUUID(), cardId: card.id, at: now(), by, stage: stage.id, disposition, ...causeFromEnv() };
+    const event = { type: 'CardArchived', eventId: randomUUID(), cardId: card.id, at: now(), by, stage: stage.id, disposition, ...envelope() };
     await dispatch(event, 'before'); // a declared policy hook may still veto (e.g. who may discard)
     await log.append(event);
     const updated = rebuild(await log.read()).get(card.id);
@@ -826,13 +880,13 @@ export async function openBoard({ manifest: manifestArg, manifestPath, log, boar
     const j = (line) => journal?.write?.(line); // a human-readable trace — observability for the run
     let card = await loadCard(seedRef);
     if (!card) throw new Error(`run: card "${seedRef}" not found`);
-    await log.append({ type: 'RunStarted', eventId: randomUUID(), at: now(), by, cardId: card.id, exit, ...causeFromEnv() });
+    await log.append({ type: 'RunStarted', eventId: randomUUID(), at: now(), by, cardId: card.id, exit, ...envelope() });
     bus.emit('run', { phase: 'start', card, exit });
     j(`▶ run ${card.slug ? card.slug + '@' : ''}${card.id.slice(0, 8)}  ·  goal: ${exit}`);
 
     const trail = [];
     const end = async (outcome, reason) => {
-      await log.append({ type: 'RunEnded', eventId: randomUUID(), at: now(), by, cardId: card.id, outcome, reason: String(reason ?? '').slice(0, 280), steps: trail.length, ...causeFromEnv() });
+      await log.append({ type: 'RunEnded', eventId: randomUUID(), at: now(), by, cardId: card.id, outcome, reason: String(reason ?? '').slice(0, 280), steps: trail.length, ...envelope() });
       bus.emit('run', { phase: 'end', card, outcome, reason });
       j(`■ ${outcome}${reason ? ': ' + reason : ''}  (${trail.length} step(s))`);
       return { outcome, card, reason, steps: trail };
@@ -891,7 +945,7 @@ export async function openBoard({ manifest: manifestArg, manifestPath, log, boar
   async function judgeExit(card, exit) {
     const hook = {
       id: 'run:exit',
-      evaluator: manifest.runExitEvaluator ?? manifest.agreementEvaluator, // undefined -> claude -p
+      evaluator: manifest.runExitEvaluator ?? manifest.agreementEvaluator, // undefined -> the resolved harness one-shot (defaultJudge)
       phase: 'before',
       policy: `Run exit criterion:\n- ${exit}`,
       evaluate:
@@ -944,7 +998,7 @@ export async function openBoard({ manifest: manifestArg, manifestPath, log, boar
   // bumping the causation depth so any verbs the agent calls (and the gates they
   // fire) stay bounded. stdout is ignored — the gate, not the agent, is the truth.
   async function defaultInvoke(brief, { boardDir, scratch }) {
-    const command = manifest.runInvoker ?? DEFAULT_INVOKER;
+    const command = manifest.runInvoker ?? defaultJudge();
     await execCommand(command, {
       KANBENTO_PROMPT: brief,
       KANBENTO_BOARD: boardDir ?? '',
@@ -975,7 +1029,7 @@ export async function openBoard({ manifest: manifestArg, manifestPath, log, boar
       fromRevision: baselineProgram.revision,
       toRevision: program.revision,
       changeset,
-      ...causeFromEnv(),
+      ...envelope(),
     });
 
     // Frozen cards are exempt: their disposition is the invariant, not their stage —
@@ -1061,7 +1115,7 @@ export async function openBoard({ manifest: manifestArg, manifestPath, log, boar
     handle = String(handle ?? '').replace(/^@/, '');
     if (!handle) throw new Error('join: `handle` is required');
     if (!location) throw new Error('join: `location` is required');
-    await log.append({ type: 'MemberJoined', eventId: randomUUID(), at: now(), by, handle, location, ...causeFromEnv() });
+    await log.append({ type: 'MemberJoined', eventId: randomUUID(), at: now(), by, handle, location, ...envelope() });
     bus.emit('joined', { handle, location });
     return rebuildRoster(await log.read()).get(handle);
   }
@@ -1070,7 +1124,7 @@ export async function openBoard({ manifest: manifestArg, manifestPath, log, boar
     handle = String(handle ?? '').replace(/^@/, '');
     if (!handle) throw new Error('leave: `handle` is required');
     if (!rebuildRoster(await log.read()).has(handle)) throw new Error(`leave: "${handle}" is not a member`);
-    await log.append({ type: 'MemberLeft', eventId: randomUUID(), at: now(), by, handle, ...causeFromEnv() });
+    await log.append({ type: 'MemberLeft', eventId: randomUUID(), at: now(), by, handle, ...envelope() });
     bus.emit('left', { handle });
   }
 
@@ -1080,8 +1134,10 @@ export async function openBoard({ manifest: manifestArg, manifestPath, log, boar
 
   // --- reads (pure — never fire hooks) ---------------------------------------
 
-  async function pool() {
-    return [...rebuild(await log.read()).values()];
+  // `evts`: a log the caller already read (one read shared by the board render and the
+  // reading over it); omitted, the log is read here.
+  async function pool(evts) {
+    return [...rebuild(evts ?? await log.read()).values()];
   }
 
   async function card(ref) {
@@ -1114,12 +1170,47 @@ export async function openBoard({ manifest: manifestArg, manifestPath, log, boar
       at: now(),
       by,
       ...(title != null && title !== '' ? { title } : {}), // agent may synthesize a new description
-      ...causeFromEnv(),
+      ...envelope(),
     };
     await dispatch(event, 'before');
     await log.append(event);
     await dispatch(event, 'after');
     return rebuild(await log.read()).get(into.id);
+  }
+
+  // --- deposit (a card's content becomes a record) ---------------------------
+
+  // The record file is the command layer's write (depositCard in commands.js); the
+  // kernel owns the event and the fold. What happens to the card is derived from its
+  // stage's role (depositRole): options -> it owed nothing, the card folds out and the
+  // record continues it; done -> it delivered, the card stays and gains a `deposited`
+  // edge. `handles` are the card's stored spellings at deposit time (id, slug, CURIE),
+  // so edges written against the card keep resolving to the record (depositAliases).
+  async function deposit(cardRef, { curie, path, handles, by = 'agent' } = {}) {
+    const evts = await log.read();
+    const card = resolveCard(rebuild(evts), cardRef);
+    if (!card) throw new Error(`deposit: card "${cardRef}" not found`);
+    const role = depositRole(manifest, card);
+    const prior = foldDeposits(evts).get(card.id);
+    if (prior) throw new Error(`deposit: card is already deposited as ${prior.curie}`);
+    if (!curie || !path) throw new Error('deposit: the record curie and path are required');
+    const event = {
+      type: 'CardDeposited',
+      eventId: randomUUID(),
+      cardId: card.id,
+      at: now(),
+      by,
+      stage: card.state,
+      role,
+      curie,
+      path,
+      ...(role === 'options' ? { handles: handles ?? cardHandleSpellings(card) } : {}),
+      ...envelope(),
+    };
+    await dispatch(event, 'before');
+    await log.append(event);
+    await dispatch(event, 'after');
+    return { card: rebuild(await log.read()).get(card.id) ?? null, event };
   }
 
   // --- procedureInvoked (log a routine invocation — audit-only) ---------------
@@ -1141,7 +1232,7 @@ export async function openBoard({ manifest: manifestArg, manifestPath, log, boar
       curie,
       at: now(),
       by,
-      ...causeFromEnv(),
+      ...envelope(),
       ...stamp,
     };
     await log.append(event);
@@ -1174,7 +1265,7 @@ export async function openBoard({ manifest: manifestArg, manifestPath, log, boar
       to,
       at: now(),
       by,
-      ...causeFromEnv(),
+      ...envelope(),
     };
     await log.append(event);
     bus.emit('graduated', { record: curie, from: from ?? null, to });
@@ -1207,96 +1298,11 @@ export async function openBoard({ manifest: manifestArg, manifestPath, log, boar
       ...(retitled ? { retitled: true } : {}), // a title change rode this body write — witnessed, not accreted
       at: now(),
       by,
-      ...causeFromEnv(),
+      ...envelope(),
     };
     await log.append(event);
     bus.emit('elaborated', { ref: target, kind, mode });
     return event;
-  }
-
-  // --- act (play a move in the Collaborate protocol) -------------------------
-
-  // Append a binding event to the card's current enactment (the COLLABORATE protocol —
-  // note:collaborate-protocol-draft). A move lands its declared `out`s onto the
-  // enactment keyed (card, stage, attempt); the log is the binding history. Discipline
-  // (notation-not-runtime): SINGLE-BINDING is HARD-REFUSED as store integrity (a param
-  // binds once, ever — like idempotency); everything else is JUDGMENT — a missing `in`,
-  // an unknown move, an off-role play WARN, never wall. The parsed `protocol` + `strict`
-  // are passed in by the caller (it resolves + parses the agreement doc); a Move-less
-  // `remark` is the untyped overflow hatch (accepted with no checks). Returns
-  // { card, event, warnings, attempt }.
-  async function act(cardRef, moveName, { bindings = {}, remark = null, role = null, protocol = null, protocolName = null, strict = false, by = 'agent' } = {}) {
-    const events = await log.read();
-    const card = resolveCard(rebuild(events), cardRef);
-    if (!card) throw new Error(`act: card "${cardRef}" not found`);
-    assertLive(card, 'act');
-    const stage = card.state;
-    const warnings = [];
-
-    // The untyped remark — the overflow buffer; no binding, no checks (the hatch must
-    // exist so exceptions don't drain back into ephemeral prose and die there).
-    if (!moveName) {
-      const text = String(remark ?? '').trim();
-      if (!text) throw new Error('act: a Move or a --remark is required — act <card> <Move> [key=value...] | act <card> --remark "<text>"');
-      const attempt = attemptFor(events, card.id, null) || 1;
-      const event = { type: 'MoveActed', eventId: randomUUID(), cardId: card.id, at: now(), by, stage, attempt, move: null, remark: text, ...causeFromEnv() };
-      await log.append(event);
-      bus.emit('acted', { card: card.id, remark: text });
-      return { card, event, warnings, attempt };
-    }
-
-    const def = protocol ? protocolMoveDef(protocol, moveName) : null;
-    if (!def) {
-      const msg = `unknown move "${moveName}"${protocol ? ' — not in the declared protocol' : ' — no protocol declared on this board'}`;
-      if (strict) throw new Error(`act: ${msg}`);
-      warnings.push(msg);
-    }
-    role = role ?? def?.role ?? null;
-    if (def && role && role !== def.role) warnings.push(`move "${moveName}" is owned by ${def.role}, acted as ${role}`);
-
-    const attempt = attemptFor(events, card.id, def);
-    const enactments = foldEnactments(events, card.id);
-    const bound = enactments.get(attempt)?.bindings ?? {};
-    const prevBound = attempt > 1 ? (enactments.get(attempt - 1)?.bindings ?? {}) : {};
-
-    // Missing-in WARNINGS — a move fired before its precondition bound is a judgment call
-    // the agent owns (it may know better); surface it, never refuse.
-    for (const p of def?.in ?? []) {
-      const has = def.prevIns.includes(p) ? prevBound[p] !== undefined : bound[p] !== undefined;
-      if (!has) warnings.push(`missing in "${p}"${def.prevIns.includes(p) ? ' (previous attempt)' : ''} — not yet bound on this enactment`);
-    }
-
-    // The bindings this move lands: its declared `out`s (marker value `true`), overlaid
-    // with explicit key=value / body. A provided key outside the move's outs WARNS.
-    const outs = def?.out ?? [];
-    const landing = {};
-    for (const p of outs) landing[p] = true;
-    for (const [k, v] of Object.entries(bindings)) {
-      if (def && !outs.includes(k)) warnings.push(`param "${k}" is not an out of "${moveName}"`);
-      landing[k] = v;
-    }
-    if (!Object.keys(landing).length) throw new Error(`act: move "${moveName}" binds nothing — declare its outs in the protocol, or pass key=value`);
-
-    // HARD REFUSE double-binding — store integrity, the class of rule append-only +
-    // idempotency keys are: a parameter binds once, ever. Ship/Polish/Reject are
-    // exclusive BY THIS: all bind `verdict`, so the second to fire is refused here.
-    for (const p of Object.keys(landing)) {
-      if (bound[p] !== undefined) {
-        throw new Error(`act: "${p}" is already bound on attempt ${attempt} (= ${JSON.stringify(bound[p])}) — single-binding: a parameter binds once, ever. Rework is a fresh attempt, not a rebind.`);
-      }
-    }
-
-    // The opening move records the choice — an opener (no current-attempt in) stamps the
-    // governing protocol name onto its event, so the enactment is self-describing: later
-    // reads (workspace/lint) resolve the agreement per enactment from the log.
-    const stampProtocol = protocolName && protocolMoveIsOpener(def);
-    // A remark composes onto the move — the same MoveActed event carries both fields (a move
-    // with a note is one utterance). Empty/whitespace remarks are dropped; the move stands.
-    const noteText = String(remark ?? '').trim();
-    const event = { type: 'MoveActed', eventId: randomUUID(), cardId: card.id, at: now(), by, stage, attempt, move: moveName, ...(role ? { role } : {}), ...(stampProtocol ? { protocol: protocolName } : {}), bindings: landing, ...(noteText ? { remark: noteText } : {}), ...causeFromEnv() };
-    await log.append(event);
-    bus.emit('acted', { card: card.id, move: moveName, warnings });
-    return { card, event, warnings, attempt };
   }
 
   // --- watch (a standing observation on external state) ----------------------
@@ -1315,7 +1321,7 @@ export async function openBoard({ manifest: manifestArg, manifestPath, log, boar
     const card = resolveCard(rebuild(events), cardRef);
     if (!card) throw new Error(`watch: card "${cardRef}" not found`);
     assertLive(card, 'watch');
-    const event = { type: 'WatchSet', eventId: randomUUID(), cardId: card.id, at: now(), by, on, question, ...causeFromEnv() };
+    const event = { type: 'WatchSet', eventId: randomUUID(), cardId: card.id, at: now(), by, on, question, ...envelope() };
     await log.append(event);
     bus.emit('watchSet', { card: card.id, on });
     return { card, on, question };
@@ -1330,7 +1336,7 @@ export async function openBoard({ manifest: manifestArg, manifestPath, log, boar
     if (!card) throw new Error(`watch: card "${cardRef}" not found`);
     const active = foldWatches(events);
     if (!active.has(watchKey(card.id, on))) return { card, on, removed: false }; // nothing to clear
-    const event = { type: 'WatchCleared', eventId: randomUUID(), cardId: card.id, at: now(), by, on, ...causeFromEnv() };
+    const event = { type: 'WatchCleared', eventId: randomUUID(), cardId: card.id, at: now(), by, on, ...envelope() };
     await log.append(event);
     bus.emit('watchCleared', { card: card.id, on });
     return { card, on, removed: true };
@@ -1413,7 +1419,9 @@ export async function openBoard({ manifest: manifestArg, manifestPath, log, boar
         if (c) {
           const lists = { ...(c.checklists ?? {}) };
           const arr = lists[e.list] ? [...lists[e.list]] : [];
-          arr[e.index] = { text: e.text, done: false }; // append-only: index is the stable position
+          // append-only: where the add lands is addPosition's rule (checklist.js).
+          const { index, placed } = addPosition(arr, e);
+          if (placed) arr[index] = { text: e.text, done: false, ...itemComment(e) };
           lists[e.list] = arr;
           c.checklists = lists;
           c.updatedAt = e.at;
@@ -1421,10 +1429,13 @@ export async function openBoard({ manifest: manifestArg, manifestPath, log, boar
       } else if (e.type === 'ChecklistItemChecked' || e.type === 'ChecklistItemUnchecked') {
         const c = cards.get(e.cardId);
         const arr = c?.checklists?.[e.list];
-        if (arr && arr[e.index]) {
+        const i = arr ? itemPosition(arr, e) : -1;
+        if (arr && arr[i]) {
           const done = e.type === 'ChecklistItemChecked';
           const next = [...arr];
-          next[e.index] = { ...next[e.index], done };
+          // A retracted item keeps its retract reason: a later toggle (allowed, done is
+          // independent history) shows in --history, not in place of why it left.
+          next[i] = { ...next[i], done, ...(next[i].retracted ? {} : itemComment(e)) };
           c.checklists = { ...c.checklists, [e.list]: next };
           c.updatedAt = e.at;
         }
@@ -1433,7 +1444,7 @@ export async function openBoard({ manifest: manifestArg, manifestPath, log, boar
         const arr = c?.checklists?.[e.list];
         if (arr && arr[e.index]) {
           const next = [...arr];
-          next[e.index] = { ...next[e.index], retracted: true };
+          next[e.index] = { ...next[e.index], retracted: true, ...itemComment(e) };
           c.checklists = { ...c.checklists, [e.list]: next };
           c.updatedAt = e.at;
         }
@@ -1442,6 +1453,7 @@ export async function openBoard({ manifest: manifestArg, manifestPath, log, boar
         if (c) {
           c.archived = e.at; // the freeze timestamp — read-only from here, dropped from active views
           c.disposition = e.disposition;
+          if (e.comment) c.archiveComment = commentOf(e);
           c.updatedAt = e.at;
         }
       } else if (e.type === 'CardsMerged') {
@@ -1454,6 +1466,20 @@ export async function openBoard({ manifest: manifestArg, manifestPath, log, boar
           into.lineage = { parent: into.lineage?.parent ?? from.lineage?.parent ?? null };
           if (e.title != null) into.title = e.title; // a rewritten description, not a mechanical concat
           cards.delete(e.from);
+        }
+      } else if (e.type === 'CardDeposited') {
+        const c = cards.get(e.cardId);
+        if (c && e.role === 'options') {
+          cards.delete(e.cardId); // owed nothing — the record continues the card; no disposition
+        } else if (c) {
+          // Delivered: the card stays where it is and points at the record that now
+          // holds its finding (same shape as a CardLinked edge).
+          const refs = { ...(c.payload?.refs ?? {}) };
+          const arr = refs.deposited ? [...refs.deposited] : [];
+          if (!arr.includes(e.curie)) arr.push(e.curie);
+          refs.deposited = arr;
+          c.payload = { ...(c.payload ?? {}), refs };
+          c.updatedAt = e.at;
         }
       } else if (!KNOWN_EVENTS.has(e.type)) {
         warnUnknownEvent(e.type); // never throw — the fold must replay what it can
@@ -1497,7 +1523,7 @@ export async function openBoard({ manifest: manifestArg, manifestPath, log, boar
     }
   }
 
-  return { manifest, log, boardDir, on: bus.on.bind(bus), capture, transition, commit, bind, link, unlink, checklistWrite, checklistToggle, checklistRetract, reslug, retitle, scope, archive, run, merge, act, graduate, elaborated, procedureInvoked, watchSet, watchCleared, watches, reconcile, sync, joinMember, leaveMember, roster, pool, card, events };
+  return { manifest, log, boardDir, commentCount: () => commented, on: bus.on.bind(bus), capture, transition, commit, bind, link, unlink, checklistWrite, checklistToggle, checklistRetract, reslug, retitle, scope, archive, run, merge, deposit, graduate, elaborated, procedureInvoked, watchSet, watchCleared, watches, reconcile, sync, joinMember, leaveMember, roster, pool, card, events };
 }
 
 // Fold WatchSet/WatchCleared into the active watch set — the same append-only projection as
@@ -1511,6 +1537,47 @@ export function foldWatches(evts) {
     else if (e.type === 'WatchCleared') active.delete(watchKey(e.cardId, e.on));
   }
   return active;
+}
+
+// Fold CardDeposited into cardId -> { cardId, curie, path, role, stage, handles, at }.
+// Pure over the log, like foldWatches: the deposit history is read by surfaces the card
+// fold no longer answers for (a pool-deposited card is gone from it).
+export function foldDeposits(evts) {
+  const out = new Map();
+  for (const e of evts) {
+    if (e.type !== 'CardDeposited') continue;
+    out.set(e.cardId, { cardId: e.cardId, curie: e.curie, path: e.path, role: e.role, stage: e.stage ?? null, handles: e.handles ?? [], at: e.at });
+  }
+  return out;
+}
+
+// Every stored spelling of a pool-deposited card -> the record CURIE it became. A
+// card->card edge stores the target's id, slug, or type:slug (storedRelTarget), and
+// those strings stay in other cards' CardLinked events and records' refs frontmatter;
+// this map is how refs, backlinks and lint resolve them to the record.
+export function depositAliases(evts) {
+  const out = new Map();
+  for (const d of foldDeposits(evts).values()) {
+    if (d.role !== 'options') continue;
+    for (const h of d.handles) if (h && h !== d.curie) out.set(h, d.curie);
+  }
+  return out;
+}
+
+// The spellings an edge may have stored for a card (mirrors lint's cardHandles).
+function cardHandleSpellings(c) {
+  return [c.id, c.slug, c.type && c.slug ? `${c.type}:${c.slug}` : null].filter(Boolean);
+}
+
+// Which deposit a card's stage permits — the commitment point is the boundary of
+// obligation. options: it owed nothing; done: it owed an answer and delivered it.
+// Anything else is refused: the obligation is open, and finishing or un-committing
+// the card is the ruling. An archived card is refused like every mutating verb.
+export function depositRole(manifest, card) {
+  assertLive(card, 'deposit');
+  const role = stageById(manifest, card.state)?.role ?? null;
+  if (role === 'options' || role === 'done') return role;
+  throw new Error(`deposit: card is in [${card.state}] (role ${role ?? 'none'}) — its obligation is open; finish it (move it to done) or return it to the pool first`);
 }
 
 function watchKey(cardId, on) { return `${cardId}\0${on}`; }
@@ -1632,6 +1699,20 @@ function now() {
 
 function sourceKind(source) {
   return String(source).split(':')[0]; // "agent:flow-finder" -> "agent"
+}
+
+// An event's comment as the read side carries it: the text, who gave it (the human
+// principal when known, else the actor role) and when. `on` names the checklist
+// change it rode, so a reader can tell a commented tick from a tick under an older
+// comment. Absent comment -> nothing (old logs replay to exactly the same state).
+const COMMENT_ON = {
+  ChecklistItemAdded: 'added', ChecklistItemChecked: 'checked', ChecklistItemUnchecked: 'unchecked', ChecklistItemRetracted: 'retracted',
+};
+export function commentOf(e) {
+  return { text: e.comment, by: e.principal?.name ?? e.principal?.email ?? e.by ?? null, at: e.at, ...(COMMENT_ON[e.type] ? { on: COMMENT_ON[e.type] } : {}) };
+}
+function itemComment(e) {
+  return e.comment ? { comment: commentOf(e) } : {};
 }
 
 // When a verb runs inside a hook-spawned process, the environment carries the

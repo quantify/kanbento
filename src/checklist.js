@@ -23,6 +23,27 @@ export const AC_LIST = 'Acceptance Criteria';
 export const REWORK_LIST = 'Rework';
 export const GATING_LISTS = [AC_LIST, REWORK_LIST];
 
+// Where a checklist event lands on a list — the one placement rule shared by the kernel
+// fold and every reader of raw checklist events (card --history, brief's criteria).
+// `arr` is the list as placed so far (items carrying `text`; holes allowed).
+//
+// An add: index is the stable position. Two writes that read the list before either
+// appended both add at one index; the later add then takes the end of the list (log
+// order), and an add of a text already on the list is that item (`placed: false`). An
+// item, once placed, never moves.
+export function addPosition(arr, e) {
+  const same = arr.findIndex((it) => it?.text === e.text);
+  if (same >= 0) return { index: same, placed: false };
+  return { index: arr[e.index] == null ? e.index : arr.length, placed: true };
+}
+
+// A tick, an untick or a retract: by index, except a newcomer's tick, which names its
+// item by text — its add may have landed elsewhere than the index the write saw. -1
+// when no item carries that text.
+export function itemPosition(arr, e) {
+  return e.text != null ? arr.findIndex((it) => it?.text === e.text) : e.index;
+}
+
 const CHECK_ITEM = /^\s*[-*+]\s*\[([ xX])\]\s+(.*\S)\s*$/;
 
 // Parse whole-text into ordered { text, done }.
@@ -102,9 +123,23 @@ export function incompleteReport(checklists, only = null) {
   return { ok: open.length === 0, open, missing };
 }
 
+// A live tick whose latest comment rode the tick itself (not an older add/un-check note).
+function isCommentedTick(it) {
+  return it.done && !it.retracted && it.comment?.on === 'checked';
+}
+
+// One comment as a read line: `<on>: <text> — <who>, <date>` (the `on` prefix only
+// for a checklist change). Shared by the checklist, history and archive readers.
+export function commentLine(c) {
+  const meta = [c.by, String(c.at ?? '').slice(0, 10)].filter(Boolean).join(', ');
+  return `${c.on ? `${c.on}: ` : ''}${c.text}${meta ? ` — ${meta}` : ''}`;
+}
+
 // Render all of a card's lists (or one named list) as the human read view — the
 // `## <list>` heading + numbered items. Boolean carrier: `[x]` / `[ ]`; discarded:
-// `[~]` (visible history). Counts in the heading are active-only.
+// `[~]` (visible history). Counts in the heading are active-only; once a list has a
+// tick, the heading also counts the ticks that carry a comment (evidence), so a bare
+// claim and an evidenced one are told apart without a marker under every item.
 // '' when there is nothing to show.
 export function renderChecklists(checklists, only = null) {
   const names = only ? [only] : Object.keys(checklists ?? {});
@@ -116,10 +151,15 @@ export function renderChecklists(checklists, only = null) {
       continue;
     }
     const { done, total } = listStats(items);
-    out.push(`## ${name}  (${done}/${total})`);
+    const evidenced = items.filter(isCommentedTick).length;
+    out.push(`## ${name}  (${done}/${total})${done ? ` · ${evidenced} tick${evidenced === 1 ? '' : 's'} with a comment` : ''}`);
     items.forEach((it, i) => {
       const mark = it.retracted ? '~' : (it.done ? 'x' : ' ');
       out.push(`${i + 1}. [${mark}] ${it.text}`);
+      // The latest comment sits under its item on its own line, never inside the item
+      // text. This view is for reading, not whole-text input: pasted back, its lines
+      // (the numbered items and these ↳ lines alike) would parse as plain new items.
+      if (it.comment) out.push(`     ↳ ${commentLine(it.comment)}`);
     });
     out.push('');
   }

@@ -4,9 +4,12 @@ import { resolve } from 'node:path';
 import { stages, stageById } from './manifest.js';
 import { stageAgreementPath, stageProcedurePath } from './refs.js';
 import { parseAgreement } from './agreement.js';
+import { homeConfig } from './boards.js';
+import { resolveHarness, judgeCommand } from './harness-profiles.js';
 
 // The reactive subsystem. The kernel engineers context for each event; a hook's
-// evaluator judges it. The evaluator is an LLM by default (`claude -p`) but may
+// evaluator judges it. The evaluator is an LLM by default (the resolved harness's
+// one-shot: `claude -p`, `grok -p` — see harness-profiles.js) but may
 // be any command — a local model, another agent, or a plain script. Both LLM
 // and script handlers are first-class. See docs/hooks.md.
 //
@@ -16,7 +19,15 @@ import { parseAgreement } from './agreement.js';
 // Recursion is bounded by a causation depth carried on events (see kernel.js).
 
 const MAX_DEPTH = Number(process.env.KANBENTO_MAX_HOOK_DEPTH ?? 4);
-const DEFAULT_EVALUATOR = 'claude -p "$KANBENTO_PROMPT"';
+
+// The default judge/doer: the resolved harness's headless one-shot reading
+// $KANBENTO_PROMPT — `claude -p` under Claude Code, `grok -p` under Grok Build.
+// Resolution is the ladder in harness-profiles.js (KANBENTO_HARNESS > config.json
+// `harness` > detection > claude); `fast` asks for the harness's cheap model
+// when its row names one. The only place a default harness command is minted.
+export function defaultJudge({ fast = false } = {}) {
+  return judgeCommand(resolveHarness({ config: homeConfig() }).name, { fast });
+}
 
 export function matchingHooks(manifest, event, phase) {
   if (process.env.KANBENTO_NO_HOOKS === '1') return [];
@@ -34,7 +45,8 @@ function whereMatches(where, event) {
 
 // The DoR/DoD criteria for a stage's section as [{severity, text}], from the inline manifest
 // form (`stage.entry`/`exit` = [[severity, text], ...]) or, failing that, the agreement doc's
-// Ready/Done. entry == ready (DoR), exit == done (DoD). These criteria feed the gate checklist
+// Ready/Done. entry == ready (DoR), exit == done (DoD) — except a done-role stage, whose entry
+// is its DoD (entryLabel). These criteria feed the gate checklist
 // injected on a forward transition (gateChecklistItems) — the specialist self-evaluates the
 // injected list; no separate evaluator fires on the transition (the double-gating is gone).
 export function stageCriteria(manifest, stageId, section, boardDir) {
@@ -47,9 +59,24 @@ export function stageCriteria(manifest, stageId, section, boardDir) {
   return parseAgreement(readFileSync(path, 'utf8'))[section] ?? [];
 }
 
+// The label a stage's entry criteria carry: DoR — except a done-role stage, whose entry gate IS
+// the Definition of Done (as the operating guide names it). One reading for every surface that
+// names those criteria: the gate checklist, the CLI's agreement print, the operating guide.
+export function entryLabel(stage) {
+  return stage?.role === 'done' ? 'DoD' : 'DoR';
+}
+
+// A done-role stage's entry criteria seeded as `DoR: X` before they were labelled DoD, so a card
+// may already hold `DoR: X` for today's `DoD: X` — return that older text, else null. Only a
+// done-role stage aliases: elsewhere `DoR: X` and `DoD: X` are distinct criteria (entry vs exit).
+export function legacyGateText(stage, text) {
+  return entryLabel(stage) === 'DoD' && text.startsWith('DoD: ') ? `DoR: ${text.slice(5)}` : null;
+}
+
 // Per-stage gate checklist: list name + items seeded on a forward transition into `stageId`.
-// entry → DoR items, exit → DoD items; role encoded as a `DoR:` / `DoD:` text prefix (checklist
-// items have no role field). Strength carried as uppercase MUST/SHOULD/MAY when present.
+// entry → entryLabel items (DoR; DoD on a done-role stage), exit → DoD items.
+// Role encoded as a `DoR:` / `DoD:` text prefix (checklist items have no role field).
+// Strength carried as uppercase MUST/SHOULD/MAY when present.
 // Returns null when the stage has neither entry nor exit criteria (do not create an empty list).
 // De-dupes by final item text so a repeated criterion seeds once.
 export function gateChecklistItems(manifest, stageId, boardDir) {
@@ -63,7 +90,7 @@ export function gateChecklistItems(manifest, stageId, boardDir) {
       items.push({ text, done: false });
     }
   };
-  push('DoR', stageCriteria(manifest, stageId, 'ready', boardDir));
+  push(entryLabel(stageById(manifest, stageId)), stageCriteria(manifest, stageId, 'ready', boardDir));
   push('DoD', stageCriteria(manifest, stageId, 'done', boardDir));
   if (!items.length) return null;
   return { listName: `${stageId} gate`, items };
@@ -141,7 +168,7 @@ export function isForward(manifest, from, to) {
 // Run a hook's evaluator over kernel-engineered context. The kernel builds
 // `prompt` (rendered) and `context` (structured); the evaluator reads either.
 export async function runEvaluator(hook, { event, prompt, context, boardDir }) {
-  const command = hook.evaluator ?? hook.command ?? process.env.KANBENTO_EVALUATOR ?? DEFAULT_EVALUATOR;
+  const command = hook.evaluator ?? hook.command ?? process.env.KANBENTO_EVALUATOR ?? defaultJudge();
   const depth = (event.cause?.depth ?? 0) + 1;
   return execCommand(command, {
     KANBENTO_PROMPT: prompt,
@@ -157,7 +184,8 @@ export async function runEvaluator(hook, { event, prompt, context, boardDir }) {
 // stdout carries the verdict/answer; stderr is diagnostics. Keeping them apart
 // means a verdict parser never trips over an evaluator that echoes its context.
 // Exported: the run engine's invoker (kernel.js) is the same shell-out, a doer
-// instead of a judge — `claude -p` by default, any command via manifest.runInvoker.
+// instead of a judge — the resolved harness's one-shot by default (defaultJudge),
+// any command via manifest.runInvoker.
 export function execCommand(command, extraEnv) {
   return new Promise((resolve) => {
     const child = spawn(command, { shell: true, env: { ...process.env, ...extraEnv } });

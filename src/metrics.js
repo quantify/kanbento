@@ -101,6 +101,12 @@ function buildCards(events) {
         c.archived = { at: Date.parse(e.at), disposition: e.disposition ?? null, stage: e.stage ?? null };
         break;
       }
+      case 'CardDeposited': {
+        // Only a pool deposit leaves the board; a done-role deposit is knowledge filed
+        // from a delivered card and moves no flow number.
+        if (e.role === 'options') get(e.cardId).deposited = { at: Date.parse(e.at) };
+        break;
+      }
     }
   }
   return byCard;
@@ -163,12 +169,16 @@ export function foldMetrics(events, manifest, { now = Date.now(), window = '7d' 
     if (t.committedAt != null && inWindow(t.committedAt)) committedInWindow += 1;
   }
   for (const e of events) if (e.type === 'CardsMerged' && inWindow(Date.parse(e.at))) merges += 1;
+  // Pool deposits: cards that owed nothing, become records. Counted beside merges and
+  // kept out of the discard rate — nothing was dropped.
+  let deposits = 0;
+  for (const c of cards.values()) if (c.deposited && inWindow(c.deposited.at)) deposits += 1;
 
   // Options-now (live depth) + their aging — from full history, "now" is now.
   const optionsNow = [];
   for (const c of cards.values()) {
     const t = lc.get(c.id);
-    if (!c.archived && t.currentRole === 'options' && c.capturedAt != null) optionsNow.push({ id: c.id, ageMs: now - c.capturedAt, label: c.label });
+    if (!c.archived && !c.deposited && t.currentRole === 'options' && c.capturedAt != null) optionsNow.push({ id: c.id, ageMs: now - c.capturedAt, label: c.label });
   }
   const pullRatePerDay = perDay(committedInWindow);
   const upstream = {
@@ -182,6 +192,7 @@ export function foldMetrics(events, manifest, { now = Date.now(), window = '7d' 
     discards,
     discardRate: arrivals > 0 ? discards / arrivals : null,
     merges,
+    deposits,
     aging: agingSummary(optionsNow),
   };
 
@@ -324,7 +335,7 @@ function weeklySeries(cards, lc, win, now) {
 // --- rendering ---------------------------------------------------------------
 
 // Adaptive duration: minutes under an hour, hours under two days, else days.
-function dur(ms) {
+export function dur(ms) {
   if (ms == null) return '—';
   if (ms < 3_600_000) return `${(ms / 60_000).toFixed(0)}m`;
   if (ms < 2 * DAY_MS) return `${(ms / 3_600_000).toFixed(1)}h`;
@@ -367,7 +378,7 @@ export function renderMetrics(model, { format = 'md' } = {}) {
   h(2, 'Upstream — the pool as queue AND funnel');
   p(`- **Arrivals**: ${u.arrivals} captured (${num(u.arrivalRatePerDay)}/day)`);
   p(`- **Depth ÷ pull rate**: ${u.depthNow} options ÷ ${num(u.pullRatePerDay)}/day pulled = **${days1(u.expectedWaitDays == null ? null : u.expectedWaitDays * DAY_MS)}** expected wait (Little's Law)`);
-  p(`- **Discard rate**: ${u.discards} discarded/abandoned = ${pct(u.discardRate)} of arrivals${u.merges ? ` (+${u.merges} merged)` : ''}`);
+  p(`- **Discard rate**: ${u.discards} discarded/abandoned = ${pct(u.discardRate)} of arrivals${u.merges ? ` (+${u.merges} merged)` : ''}${u.deposits ? ` (+${u.deposits} deposited as records — not discards)` : ''}`);
   p(`- **Aging** (${u.aging.count} uncommitted): median ${days1(u.aging.medianMs)}, p85 ${days1(u.aging.p85Ms)}`);
   for (const o of u.aging.oldest) p(`    - oldest: ${short(o.id)} · ${days1(o.ageMs)} · ${clip(o.label)}`);
   p();

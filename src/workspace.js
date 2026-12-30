@@ -500,6 +500,23 @@ export async function computeCardWorktreeDiff({ dataDir, cardId }) {
 // (never automatically per run; contrast removeWorktree). Removes the checkout,
 // deletes the branch, and clears the meta sidecar + patch. Guarded/best-effort so
 // a partial state never throws, but does actually remove (a later find → null).
+// The paths a card's worktree has touched against its base — committed, uncommitted
+// and untracked — read without staging or writing a patch (the pickup reading must
+// leave the worktree as it found it). null when the card has no worktree or git
+// cannot read it: the caller says nothing rather than report an error.
+export async function cardWorktreePaths({ dataDir, cardId }) {
+  const meta = await findCardWorktree({ dataDir, cardId });
+  if (!meta?.baseSha) return null;
+  try {
+    const changed = await git(['diff', '--name-only', meta.baseSha], meta.dir);
+    const untracked = await git(['ls-files', '--others', '--exclude-standard'], meta.dir);
+    const lines = (s) => s.split('\n').map((l) => l.trim()).filter(Boolean);
+    return [...new Set([...lines(changed), ...lines(untracked)])].sort();
+  } catch {
+    return null;
+  }
+}
+
 export async function removeCardWorktree({ repoRoot, dataDir, cardId, branch = null }) {
   const dir = cardWorktreeDir(dataDir, cardId);
   const wantBranch = cardBranch(cardId, branch);

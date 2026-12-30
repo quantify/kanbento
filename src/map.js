@@ -257,7 +257,9 @@ export function renderMapIndex(records, manifest) {
     const emit = (parent, depth) => {
       for (const r of (byParent.get(parent) ?? []).sort((a, b) => ((a.curie ?? a.path) < (b.curie ?? b.path) ? -1 : 1))) {
         lines.push(`${'  '.repeat(depth)}- [${r.curie ?? r.path}](${r.path})${r.status ? ` — ${r.status}` : ''}`);
-        emit(r.curie, depth + 1);
+        // A record without a curie (a folder space with no id yet) has no children to find,
+        // and its null would name the roots again.
+        if (r.curie) emit(r.curie, depth + 1);
       }
     };
     emit(null, 0);

@@ -267,6 +267,20 @@ export function lintOrphanDocs(docs = [], cards = []) {
   return out;
 }
 
+// Retired manifest keys: nothing reads them, so the board loads and runs with them in
+// place; lint names them in one finding so the manifest can be tidied.
+export function lintRetiredFacets(manifest) {
+  const keys = [];
+  if (manifest?.protocol !== undefined) keys.push('`protocol`');
+  if (manifest?.policies?.protocol !== undefined) keys.push('`policies.protocol`');
+  if (!keys.length) return [];
+  return [{
+    kind: 'retired',
+    ref: manifest?.board?.id ?? 'board',
+    message: `the protocol facet is retired — ${keys.join(' and ')} ${keys.length > 1 ? 'are' : 'is'} ignored; remove ${keys.length > 1 ? 'them' : 'it'} from the manifest`,
+  }];
+}
+
 // The full advisory pass: every check, one finding list.
 export function lintRecords({ cards = [], records = [] }, manifest, { exists, knownExtra, accretion, scopes, dir, boundDocs } = {}) {
   const findings = [
@@ -278,6 +292,7 @@ export function lintRecords({ cards = [], records = [] }, manifest, { exists, kn
     ...lintRelations({ cards, records }, manifest),
     ...lintShape(records, { accretion }),
     ...lintScope({ cards, records }, { scopes, manifest, dir }),
+    ...lintRetiredFacets(manifest),
   ];
   return { findings, ok: findings.length === 0 };
 }

@@ -1,51 +1,69 @@
 #!/usr/bin/env node
-import { Command } from 'commander';
-import { join, resolve, basename, dirname } from 'node:path';
+import { Command, Option } from 'commander';
+import { join, resolve, basename, dirname, relative } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { existsSync, statSync, readdirSync, readFileSync, appendFileSync } from 'node:fs';
-import { mkdir, writeFile, copyFile, readFile } from 'node:fs/promises';
+import { mkdir, writeFile, copyFile, readFile, stat } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import pkg from '../package.json' with { type: 'json' };
 import { openBoard, summary } from './kernel.js';
+import { depositAliases } from './kernel.js';
 import { FileLog } from './eventlog.js';
 import { resolveBoardDir, resolveInitTarget, manifestPathIn, dataDirIn, dataFilePath, legacyDataFiles, migrateDataFiles, hasManifest, repoRoot, registerBoard, gitObserver, gitIdentity, homeConfig } from './boards.js';
 import { compile, diffCompiled, isEmptyChangeset, reconcileMoves } from './compile.js';
 import { indexRecords, indexDocs } from './binding.js';
-import { forwardEdges, collectBacklinks, neighborhood, parseCurie, refEdges, collectFrontier, stageProcedurePath, stageAgreementPath, presentIncoming, refTarget, refsFromArgs } from './refs.js';
-import { boardRepertoire, parseProtocol, protocolStrict, checkRepertoireStrict, stampedProtocol, renderWorkspace, renderRoleProjection, lintProtocolEnactments } from './collaborate.js';
+import { forwardEdges, collectBacklinks, neighborhood, parseCurie, refEdges, collectFrontier, cardLookup, stageProcedurePath, stageAgreementPath, presentIncoming, refsFromArgs } from './refs.js';
 import { parseAgreement } from './agreement.js';
 import { lintRecords, cardHandles } from './lint.js';
 import { foldAccretion } from './accretion.js';
 import { renderMap, renderMapIndex, renderFootprints, renderCuration, recordFootprints } from './map.js';
-import { foldMetrics, renderMetrics } from './metrics.js';
+import { foldMetrics, renderMetrics, dur } from './metrics.js';
 import { writeFrontmatterBlock, writeFrontmatterField, readFrontmatter } from './frontmatter.js';
 import { search as searchStore } from './search.js';
-import { execFileSync, spawn } from 'node:child_process';
-import { execCommand } from './hooks.js';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { findTui, pickRuntime, planTui } from './tui.js';
+import { execCommand, defaultJudge, entryLabel } from './hooks.js';
 import { materialize, materializeNetwork, renderNetwork, renderBoard, renderPortfolio, writeProjection, handle, cardLine, loopCeiling } from './projection.js';
 import { slugify } from './slug.js';
 import { resolveBody, editFile } from './input.js';
 import { renderAgents } from './agents.js';
 import { EVOLVING_MD } from './evolving.js';
-import { renderSchema } from './protocol.js';
+import { renderSchema, GLYPH } from './protocol.js';
 import { parseChecklistItems, renderChecklists, incompleteReport } from './checklist.js';
-import { loadManifest, mergeManifests, typeDef, vocabTerms, embodiedTypes, recordTypes, portfolioTypes, admittedSourcesNote, optionsStageIds, stages } from './manifest.js';
+import { loadManifest, mergeManifests, typeDef, vocabTerms, embodiedTypes, recordTypes, portfolioTypes, admittedSourcesNote, optionsStageIds, stages, stageById } from './manifest.js';
 import { discoverBoards, deriveRoster, discoverNetworks, anchorOf } from './network.js';
 import { retain as retainCase, taxonomy as caseTaxonomy, migrateCases, casesDir } from './cases.js';
 import { captureCard, noteCard, elaborateCard, reaffirmCard, graduateRecord, scopeCard, applyReslug, mergeCards, indexCardBoundDocs, syncBoard, parseLane, mergeRefs, linkRefs, unlinkRefs, resolvePiece, listSkills, assembleProcedure, resolveProcedure, runnableKnownCuries, contentDigest, sweepShouldRestamp, resolveRelTargets, resolveRelTarget } from './commands.js';
 import { declaredParams, validateParams, createRunDir, runInitHook, interpolate, declaredArtifacts, renderArtifactsSection, renderDispositionSection, finalizeRun, resolveRunDir, effectiveDisposition } from './runner.js';
+import { harnessSession } from './harness-profiles.js';
+import { pickedUp, pickupNote, claimsOn, claimOf, cardBrief } from './pickup.js';
+import { listsPart, linksPart, docPart } from './brief.js';
 import { resolveExecTemplate, readConfig, resolveGrant, assembleRunner, runShell, prepareSandbox, harnessEnv } from './runnercmd.js';
-import { declaredWorkspace, findRepoRoot, workspaceBranch, materializeWorktree, materializeCardWorktree, findCardWorktree, computeCardWorktreeDiff, removeCardWorktree } from './workspace.js';
+import { declaredWorkspace, findRepoRoot, workspaceBranch, materializeWorktree, materializeCardWorktree, findCardWorktree, computeCardWorktreeDiff, removeCardWorktree, cardWorktreePaths } from './workspace.js';
 import { registerSchedule, removeSchedule, annotateSchedules, fireSchedule, grantSummary } from './schedule.js';
 import { assertSupportedOn, checkWatches, readWatchState, stateKey, SUPPORTED_NAMESPACES } from './watch.js';
 import { resolveDotPath, formatProjected } from './dotpath.js';
 import { computeStats, renderStats } from './stats.js';
+import { cardHistory, renderHistory } from './history.js';
 import { resolveScopes, assertScope, recordScopes, formatScopeSummary, scopeIds } from './scope.js';
 import { vendorSite, loadVendorStubs } from './vendor.js';
+import { depositCard, depositedMatch, resolveFactSubject } from './commands.js';
+import { factsPath, loadFacts, renderFacts, planFacts, appendFacts, keyLedger, nearestKeys, nearKeys, direction, describeDirection, ago, isExpired, currentFacts, factLine, lintFacts, inTimeOrder, isoOrNull, KEY_RE, suggestKey } from './facts.js';
+import { citationOf, citationsIn, pieceDocument, subjectResolver, recordIndex, judgeCitation, whyNotFound, citationsOnBoard, lintCitations, looseSpelling } from './citations.js';
+// sql.js never loads node:sqlite at import — only openEngine does, when the verb runs.
+import { SQL_ROW_CAP, openEngine, buildDatabase, tablesNamedIn, checkQuery, runQuery, formatText, formatCsv, formatJson, renderSchemaListing } from './sql.js';
 
 // Advertise this entrypoint so hook handlers can call verbs back (the board
 // reacting to itself). Inherited by spawned handlers via the environment.
 process.env.KANBENTO_CLI ??= fileURLToPath(import.meta.url);
+
+// When the reader of the output goes away (`kanbento fact … | head -1`), the rest of
+// the output is dropped and the verb finishes as it would have: no EPIPE trace, and
+// no write the verb makes after printing is cut short.
+process.stdout.on('error', (e) => {
+  if (e.code !== 'EPIPE') throw e;
+  process.stdout.write = () => true;
+});
 
 // Thin CLI adapter over the kernel. The kernel is a library (openBoard); this is
 // one transport. Each verb is a Commander command — options/help/validation come
@@ -80,6 +98,77 @@ const DATA_GITIGNORE = ['# kanbento — generated state, regenerated on demand',
 
 // --- board context ----------------------------------------------------------
 
+// The action comment (-m/--comment) of this invocation: set once by the preAction hook,
+// handed to every board the verb opens, so the kernel stamps it on the events the verb
+// writes. `openedBoards` lets the postAction hook tell when it found nothing to ride.
+let verbComment = null;
+const openedBoards = [];
+// Each opened board's log, holding the events this invocation wrote — what the pickup
+// note compares against the log as the verb found it (printPickups, run by the postAction hook).
+const boardWrites = new Map();
+const logSize = (path) => stat(path).then((s) => s.size, () => null);
+// The log the CLI opens records what this call appended. It also keeps its latest
+// read, so the reading reuses the log the verb's BOARD.md render just read instead of
+// parsing it again: `latest()` hands that read back while the file still has the bytes
+// it was read at (an append from anywhere grows it) and no caller has added to the
+// array, and reads afresh otherwise.
+class WrittenLog extends FileLog {
+  written = [];
+  #last = null;
+  async append(event) {
+    await super.append(event);
+    this.written.push(event);
+    return event;
+  }
+  // The size is taken before the read: an append landing in between leaves the read
+  // newer than its size, so the next latest() reads again rather than miss it.
+  async read() {
+    const bytes = await logSize(this.path);
+    const events = await super.read();
+    this.#last = { events, count: events.length, bytes };
+    return events;
+  }
+  async latest() {
+    const last = this.#last;
+    if (last && last.bytes != null && last.events.length === last.count && (await logSize(this.path)) === last.bytes) return last.events;
+    return this.read();
+  }
+}
+
+// Verbs whose action writes events — each takes -m/--comment. Read-only verbs never
+// declare it, so commander refuses the flag there instead of dropping it.
+const COMMENTED_VERBS = ['capture', 'transition', 'commit', 'archive', 'run', 'merge', 'deposit', 'elaborate', 'graduate', 'scope', 'link', 'unlink', 'checklist', 'watch', 'request', 'feedback', 'reconcile', 'upgrade'];
+// Verbs that change something yet take no comment: they refuse -m/--comment with the
+// reason (where the why goes instead), not commander's bare "unknown option". Their
+// names also reach the operating guide (describeVerbs -> the Say-why step).
+const RECORD_FILE = 'writes a record file, not an event — put the why in the record itself';
+const COMMENT_REFUSED = {
+  note: RECORD_FILE,
+  reaffirm: RECORD_FILE,
+  'cases retain': RECORD_FILE,
+  sync: 'catches the log up with edits already made to files on disk — the why belongs with those edits (in the file, or the commit that made them); --write writes files, not events',
+  do: 'serves a procedure — comment the board actions the procedure leads to, on the verbs that make them',
+};
+const COMMENT_FLAG = '-m, --comment <text>';
+const COMMENT_HELP = 'why: the reason or the evidence behind this action, stored on the event it writes (never a restatement of the action)';
+// One comment per call: a second -m/--comment is refused at parse time (before anything
+// is written), never left to overwrite the first.
+function oneComment(value, previous) {
+  if (previous !== undefined) throw new Error('-m/--comment given twice — one comment per call; put the whole why in one');
+  return value;
+}
+
+// A verb's name as typed, with its parent for a nested one (`cases retain`).
+function verbPath(cmd) {
+  return cmd.parent && cmd.parent !== program ? `${cmd.parent.name()} ${cmd.name()}` : cmd.name();
+}
+
+// A mixed verb in a read mode (checklist read / --incomplete, watch list) has no event
+// for the comment to ride — refuse it rather than drop it.
+function refuseCommentOnRead(what) {
+  if (verbComment) throw new Error(`${what} reads only — a comment has nothing to ride; drop -m/--comment`);
+}
+
 // Open the board named by the global --board (for verbs that operate on one).
 async function openCtx() {
   const g = program.opts();
@@ -95,7 +184,10 @@ async function openCtx() {
     throw new Error(`board at ${dir} uses the pre-0.3 store layout (${legacy.map((f) => '.kanbento/' + f.name).join(', ')} at the store root) — run: kanbento upgrade`);
   }
   const dataDir = dataDirIn(dir);
-  const board = await openBoard({ manifestPath, log: new FileLog(dataFilePath(dir, 'events.jsonl')), boardDir: dir, observe: gitObserver(dir), identify: gitIdentity(dir) });
+  const log = new WrittenLog(dataFilePath(dir, 'events.jsonl'));
+  const board = await openBoard({ manifestPath, log, boardDir: dir, observe: gitObserver(dir), identify: gitIdentity(dir), session: harnessSession(), comment: verbComment });
+  openedBoards.push(board);
+  boardWrites.set(board, log);
   board.on('hook', (e) => {
     if (e.phase === 'before') {
       // A soft gate (SHOULD/MAY) that disapproved is a WARN/INFO, not a VETO — it passed.
@@ -197,7 +289,20 @@ function protectChecklistArgv(argv) {
   for (; i < out.length; i++) {
     if (out[i] === '--') break; // already end-of-options
     if (typeof out[i] === 'string' && CHECKLIST_INLINE_PREFIX.test(out[i])) {
-      out.splice(i, 0, '--');
+      // A trailing -m/--comment stays a flag: lift it (and its value) in front of the `--`,
+      // in every spelling commander accepts (`-m x`, `-mx`, `--comment x`, `--comment=x`).
+      // With no value left it is an error, never an ignored item line.
+      const lifted = [];
+      for (let j = i; j < out.length; j++) {
+        const t = out[j];
+        if (t === '-m' || t === '--comment') {
+          if (j + 1 >= out.length) throw new Error('checklist: -m/--comment needs text — the reason or the evidence');
+          lifted.push(...out.splice(j, 2)); j--;
+        } else if (typeof t === 'string' && (t.startsWith('--comment=') || /^-m./.test(t))) {
+          lifted.push(...out.splice(j, 1)); j--;
+        }
+      }
+      out.splice(i, 0, ...lifted, '--');
       break;
     }
   }
@@ -240,6 +345,35 @@ program
   .option('--board <ref>', 'shared @name, a <dir>, or (omitted) walk up from cwd for a board')
   .option('--manifest <path>', 'override the manifest path')
   .showHelpAfterError('(run `kanbento --help` or `kanbento help <verb>`)');
+
+// -m/--comment: read once before the action, so every board the verb opens stamps it.
+program.hook('preAction', (_root, actionCmd) => {
+  const raw = actionCmd.opts().comment;
+  if (raw === undefined) return;
+  const why = COMMENT_REFUSED[verbPath(actionCmd)];
+  if (why) throw new Error(`${verbPath(actionCmd)} takes no -m/--comment: it ${why}`);
+  if (!String(raw).trim()) throw new Error(`${actionCmd.name()}: -m/--comment needs text — the reason or the evidence`);
+  verbComment = String(raw).trim();
+});
+// The note is advisory: whatever goes wrong in it, the verb's write has landed and
+// its output and exit code stand. A failure leaves one line on stderr — silence would
+// hide a broken note for good, and stderr leaves stdout and the exit code as the
+// verb made them.
+program.hook('postAction', async () => {
+  for (const [board, log] of boardWrites) {
+    try {
+      await printPickups(board, log);
+    } catch (e) {
+      console.error(`⚠ pickup note skipped: ${e?.message ?? e}`);
+    }
+  }
+});
+// A comment that rode no event (an idempotent no-op, a record-only link) is said out loud.
+// `fact` writes no event: its comment is the row's note, recorded in the facts file.
+program.hook('postAction', (_root, actionCmd) => {
+  if (!verbComment || actionCmd.name() === 'fact' || openedBoards.some((b) => b.commentCount() > 0)) return;
+  console.error(`⚠ comment not recorded — this ${actionCmd.name()} wrote no event for it to ride (nothing changed on the log)`);
+});
 
 program
   .command('init')
@@ -520,120 +654,6 @@ worktree
     console.log(`⊘ removed card worktree for ${handle(card)}`);
   });
 
-// Parse one repertoire entry's agreement doc (resolved via its ref) into the moves.
-// Returns an empty protocol when the ref is absent/unreadable (the facet stays inert,
-// never throws).
-async function parseAgreementProto(manifest, dir, agreementRef) {
-  let proto = parseProtocol('');
-  if (agreementRef) {
-    const t = refTarget(manifest, agreementRef);
-    if (t?.path) {
-      try { proto = parseProtocol((await readFrontmatter(resolve(dir, t.path))).body); } catch { /* unreadable — inert */ }
-    }
-  }
-  return proto;
-}
-
-// Resolve the governing protocol for a card from the board REPERTOIRE (the map of games
-// the board knows). Invocation picks the game: an explicit `--protocol <name>` wins; else
-// the pattern stamped on the card's opening move (per-enactment, self-describing from the
-// log); else the sole repertoire entry (a single-entry repertoire needs no choice); else
-// ambiguous — warn and fall back to an inert protocol. Returns { pattern, entry, proto,
-// warnings }.
-async function resolveGoverning(manifest, dir, { events = [], cardId = null, explicit = null } = {}) {
-  const rep = boardRepertoire(manifest);
-  const names = Object.keys(rep);
-  const warnings = [];
-  let pattern = null;
-  if (explicit) {
-    pattern = explicit;
-    if (!rep[explicit]) warnings.push(`protocol "${explicit}" is not in the board repertoire (${names.join(', ') || 'empty'})`);
-  } else {
-    const stamped = cardId ? stampedProtocol(events, cardId) : null;
-    if (stamped) pattern = stamped;
-    else if (names.length === 1) pattern = names[0];
-    else if (names.length > 1) warnings.push(`ambiguous protocol — the repertoire has ${names.length} patterns (${names.join(', ')}); pass --protocol <pattern>`);
-  }
-  const entry = pattern ? rep[pattern] : null;
-  const proto = await parseAgreementProto(manifest, dir, entry?.agreement);
-  return { pattern, entry, proto, warnings };
-}
-
-// Parse `key=value` binding tokens into a bindings object (the move's `out`s). A token
-// without `=` is not a binding — the CLI names the fix.
-function parseBindings(pairs, verb) {
-  const out = {};
-  for (const tok of pairs ?? []) {
-    const s = String(tok);
-    const i = s.indexOf('=');
-    if (i <= 0) throw new Error(`${verb}: "${s}" is not a key=value binding — a move binds its outs as key=value (or use -F for a body)`);
-    out[s.slice(0, i)] = s.slice(i + 1);
-  }
-  return out;
-}
-
-// `act` — play a move in the Collaborate protocol (append a binding event), or drop an
-// untyped remark (--remark). The write side of the workspace; `workspace` is the read
-// side. Single-binding is hard-refused in the kernel; missing ins / unknown moves warn.
-program
-  .command('act')
-  .argument('<ref>', 'card handle slug@id, or a bare id, slug, CURIE, or unique prefix')
-  .argument('[move]', 'the Move to play (e.g. Deliver, Review, Ship) — omit with --remark for an untyped note')
-  .argument('[pairs...]', 'out bindings as key=value (e.g. verdict=ship)')
-  .summary('play a move in the Collaborate protocol — append a binding event to the card enactment (--remark for an untyped note)')
-  .option('-F, --body-file <path>', 'read a body binding from a file (- for stdin) — binds the move\'s single free out')
-  .option('--remark <text>', 'an untyped free-text note on the enactment (the overflow hatch; no move, no binding)')
-  .option('--as <role>', 'the role the move is played as (default: the move\'s owner in the protocol)')
-  .option('--protocol <name>', 'select the governing protocol from the board repertoire (default: the enactment\'s stamped pattern, else the sole entry)')
-  .action(act(async ({ board, dir }, ref, move, pairs, opts) => {
-    // Remark-only (no Move) — the overflow hatch. A remark WITH a move is not this branch:
-    // it composes onto the move below (a move with a note is a natural utterance, not a
-    // competing form), so a present move is never silently dropped.
-    if (!move) {
-      const res = await board.act(ref, null, { remark: opts.remark ?? (Array.isArray(pairs) ? pairs.join(' ') : '') });
-      console.log(`remark on \`${handle(res.card)}\` (attempt ${res.attempt} @${res.card.state})`);
-      return;
-    }
-    const card = await board.card(ref);
-    if (!card) throw new Error(`act: no card matching "${ref}"`);
-    const events = await board.events();
-    const { pattern, proto, warnings: rw } = await resolveGoverning(board.manifest, dir, { events, cardId: card.id, explicit: opts.protocol ?? null });
-    for (const w of rw) console.error(`  ⚠ ${w}`);
-    const bindings = parseBindings(pairs, 'act');
-    const body = opts.bodyFile != null ? resolveBody([], opts, { noEditor: true }) : '';
-    if (body) {
-      const def = (proto.moves ?? []).find((m) => m.move === move);
-      const free = (def?.out ?? []).filter((o) => !(o in bindings));
-      if (def && free.length === 1) bindings[free[0]] = body;
-      else if (def && free.length !== 1) throw new Error(`act: -F body is ambiguous — "${move}" has ${free.length} free out(s); bind explicitly as <param>=...`);
-      else bindings.body = body; // no protocol/move — keep the body under a generic key
-    }
-    const res = await board.act(ref, move, { bindings, remark: opts.remark ?? null, role: opts.as ?? null, protocol: proto, protocolName: pattern, strict: protocolStrict(board.manifest) });
-    for (const w of res.warnings) console.error(`  ⚠ ${w}`);
-    const bits = Object.keys(res.event.bindings ?? {});
-    const noted = res.event.remark != null ? ' · remark' : '';
-    console.log(`${move} on \`${handle(res.card)}\` (attempt ${res.attempt} @${res.card.state})${bits.length ? ' — bound ' + bits.join(', ') : ''}${noted}`);
-  }));
-
-// `workspace` — the enactment read-model: current key (card, stage, attempt), moves
-// played, bindings, enabled moves, remarks, and the worktree path. A projection over
-// the log, same as BOARD.md. `--role` narrows to one role's projection (a briefing
-// embed). Read-only.
-program
-  .command('workspace')
-  .argument('<ref>', 'card handle slug@id, or a bare id, slug, CURIE, or unique prefix')
-  .summary('the enactment read-model — moves played, bindings, enabled moves + the worktree (a projection over the log)')
-  .option('--role <role>', 'narrow to one role\'s projection (its moves + what it watches) — the dispatch-briefing embed')
-  .action(async (ref, opts) => {
-    const { board, dir, dataDir } = await openCtx();
-    const card = await board.card(ref);
-    if (!card) throw new Error(`workspace: no card matching "${ref}"`);
-    const events = await board.events();
-    const { pattern, proto } = await resolveGoverning(board.manifest, dir, { events, cardId: card.id });
-    const meta = await findCardWorktree({ dataDir, cardId: card.id });
-    console.log(renderWorkspace({ proto, pattern, events, card, worktreePath: meta?.dir ?? null, role: opts.role ?? null }));
-  });
-
 program
   .command('request')
   .argument('<dest>', 'destination board — @handle (resolved via the registry) or a path')
@@ -672,6 +692,41 @@ program
     const { card, dropped } = await mergeCards({ board, dir }, from, into, { title: opts.title, discardDoc: !!opts.discardDoc });
     console.log(`merged ${from} → \`${handle(card)}\` "${summary(card)}"`);
     if (dropped) console.log(`  dropped ${dropped}`);
+  }));
+
+program
+  .command('deposit')
+  .argument('<card>', 'card handle slug@id, or a bare id, slug, CURIE, or unique prefix')
+  .summary("turn a card's content into a record; the stage decides the card's fate (pool: it folds out, the record continues it · done: it stays, pointing at the record)")
+  .description([
+    "Turn a card's content into a record in the knowledge layer (the builtin note by",
+    'default). What happens to the card is derived from where it sits — the commitment',
+    'point is the boundary of obligation:',
+    '',
+    '  options (the pool)  it owed nothing. The card folds out of the board with no',
+    '                      disposition (like a merged card); the record continues it —',
+    '                      same kanbento_id and slug, its title, body, forward edges and',
+    '                      scope. Edges that pointed at the card resolve to the record.',
+    '  done                it owed an answer and delivered it. The card stays, with a',
+    '                      `deposited` edge to a new record (its own id, a `from` edge',
+    "                      back); the card's bound doc becomes a one-line pointer.",
+    '  commit/active/loop  refused — finish the card or return it to the pool first.',
+    '  archived            refused, like every mutating verb.',
+  ].join('\n'))
+  .option('--type <recordType>', 'a declared record type (flow:false); seeds its first status as note --type does (default: the builtin note)')
+  .option('--slug <slug>', "pin the record's name (else the card's slug); a collision with an existing record is refused")
+  .option('--title <text>', "the record's title (else the card's title)")
+  .action(act(async ({ board, dir }, ref, opts) => {
+    const res = await depositCard({ board, dir }, ref, { type: opts.type, slug: opts.slug, title: opts.title });
+    for (const w of res.warnings) console.error(`⚠ ${w}`);
+    if (res.role === 'options') {
+      console.log(`deposited ${handle(res.card)} → \`${res.curie}\` → ${res.path}`);
+      console.log('  the card owed nothing — folded off the board; the record continues it (same id)');
+    } else {
+      console.log(`deposited ${handle(res.card)} → \`${res.curie}\` → ${res.path}`);
+      console.log(`  the card delivered — it stays at [${res.card.state}] with a deposited edge to the record`);
+      if (res.docChange?.pointer) console.log(`  ${res.docChange.pointer} now points at the record`);
+    }
   }));
 
 program
@@ -790,6 +845,16 @@ function tsOf(iso) {
   return Number.isNaN(t) ? 0 : t;
 }
 
+// A card's searchable body: its doc's body plus its captured text, unless the doc
+// already holds that text (compared whitespace-collapsed) — no term counted twice.
+function withCaptured(docBody, captured) {
+  const doc = docBody ?? '', cap = captured ?? '';
+  const flat = (s) => s.replace(/\s+/g, ' ').trim();
+  if (!flat(cap)) return doc;
+  if (!flat(doc)) return cap;
+  return flat(doc).includes(flat(cap)) ? doc : `${doc}\n\n${cap}`;
+}
+
 program
   .command('search')
   .argument('<query...>', 'terms + flat operators (bare = OR; A AND B; A NOT B — AND/OR/NOT uppercase-only)')
@@ -848,10 +913,10 @@ program
         } catch { /* a card whose body file is absent still indexes on its captured text */ }
       }
       // `title` is authored-or-null and carries the 3x boost, so it must never hold a
-      // synthetic string; `label` is what the hit line prints. An unbound card has no
-      // doc, so its CAPTURED text is the body to index — otherwise an unnamed card
-      // would carry no searchable text at all.
-      return { id: c.id, slug: c.slug, ref: handle(c), title: c.title, label: summary(c), type: c.type, description, body: body || c.body || '', archived: c.archived, scope: c.scope };
+      // synthetic string; `label` is what the hit line prints. The CAPTURED text joins
+      // the doc's body at body weight: a bound doc rarely restates it, and for an
+      // untitled card it is often the only place the card's words live.
+      return { id: c.id, slug: c.slug, ref: handle(c), title: c.title, label: summary(c), type: c.type, description, body: withCaptured(body, c.body), archived: c.archived, scope: c.scope };
     }));
     const vendors = await loadVendorStubs(dataDir);
     const hits = searchStore({ records, cards, vendors }, query, { type: opts.type, scope: opts.scope, limit });
@@ -881,15 +946,72 @@ program
     console.log(`\n${hits.length} hit(s)`);
   });
 
+const sqlVerb = program
+  .command('sql')
+  .argument('[query...]', 'one read-only query (SELECT, or WITH … SELECT), quoted as one argument; - reads it from stdin; omit to list the tables, their columns and example queries')
+  .summary('count and compare across the board — one read-only SQL query over stages, cards, events, checklist items, links, records, facts and citations, loaded into memory for the call; no query: the tables, their columns and examples')
+  .option('--csv', 'print the rows as CSV — every row, no cell cut')
+  .option('--json', 'print the rows as a JSON array — every row, no cell cut')
+  .option('--all', `print every row (the table otherwise stops at ${SQL_ROW_CAP})`)
+  .action(async (words, opts) => {
+    if (opts.csv && opts.json) throw new Error('sql: --csv or --json, not both');
+    let query = words.join(' ');
+    if (words.length === 1 && words[0] === '-') {
+      query = '';
+      for await (const chunk of process.stdin) query += chunk;
+    }
+    if (query) checkQuery(query); // refuse before the board is read
+    const sqlite = await openEngine();
+    const { board, dir } = await openCtx();
+    if (!query) {
+      const { db, counts } = await buildDatabase(sqlite, { board, dir });
+      db.close();
+      return process.stdout.write(renderSchemaListing(counts));
+    }
+    const { db } = await buildDatabase(sqlite, { board, dir }, { load: tablesNamedIn(query) });
+    try {
+      const result = runQuery(db, query);
+      process.stdout.write(opts.csv ? formatCsv(result) : opts.json ? formatJson(result) : formatText(result, { cap: opts.all ? Infinity : SQL_ROW_CAP }));
+    } finally {
+      db.close();
+    }
+  });
+// A query that opens with a -- comment reaches the parser as an option; an option name
+// never holds whitespace, so one that does is a query, and gets the two ways to pass it.
+sqlVerb.unknownOption = function (flag) {
+  if (flag.startsWith('--') && /\s/.test(flag)) {
+    const head = flag.split('\n')[0];
+    this.error(`error: unknown option '${head}${head === flag ? '' : '…'}' — a query that starts with a -- comment reads as an option; pass it on stdin (kanbento sql - < query.sql) or after -- (kanbento sql -- "<query>")`, { code: 'commander.unknownOption' });
+  }
+  return Command.prototype.unknownOption.call(this, flag);
+};
+
+program
+  .command('brief')
+  .argument('<ref>', 'card handle slug@id, or a bare id, slug, CURIE, or unique prefix')
+  .summary("one card's board line, then its claim, work and scope — who holds it (you or another session) and since when, how its work has gone, what has moved since commit — and, in any stage, what is recorded on it: every checklist with its open and retracted items, its links both ways, where its doc is; a read: writes no event, never takes the claim")
+  .action(async (ref) => {
+    const { board, dir, dataDir } = await openCtx();
+    await printBrief(board, dir, dataDir, ref);
+  });
+
 program
   .command('card')
   .argument('<ref>', 'card handle slug@id, or a bare id, slug, CURIE, or unique prefix — with --stats also a record CURIE')
   .summary('print one card as JSON, project a field via --path, or render computed --stats (display-only signals)')
   .option('--path <path>', 'project a field via minimal dot-path (e.g. .title, payload.refs.about); scalar raw, object/array as JSON; missing path exits non-zero')
   .option('--stats', 'render computed signals for this piece (display-only; open registry — first: append-accretion). Cards and records.')
+  .option('--history', 'what happened to the card and why, in order — moves, archive, checklist changes, edges, each with who, when and its comment')
   .action(async (ref, opts) => {
-    if (opts.path && opts.stats) throw new Error('card: pass --path OR --stats, not both');
+    if ([opts.path, opts.stats, opts.history].filter(Boolean).length > 1) throw new Error('card: pass one of --path, --stats, --history');
     const { board, dir } = await openCtx();
+
+    if (opts.history) {
+      const c = await board.card(ref);
+      if (!c) { console.log(`(no card matching "${ref}")`); process.exitCode = 1; return; }
+      console.log(renderHistory(handle(c), cardHistory(c.id, await board.events())));
+      return;
+    }
 
     // --stats: presentation-edge read-model over any knowledge piece (card or record).
     // Computed at the edge — never mutates the store or the domain object. See stats.js.
@@ -919,13 +1041,23 @@ program
     const out = c && (link ? { ...c, link } : c);
     if (opts.path) {
       // Project against the same object full-card would print (incl. presentation link).
-      if (!out) { process.exitCode = 1; return; }
+      if (!out) {
+        process.exitCode = 1;
+        const gone = depositedMatch(await board.events(), ref);
+        if (gone) console.error(`card: "${ref}" was deposited — it is now the record ${gone.curie} (${gone.path})`);
+        return;
+      }
       const hit = resolveDotPath(out, opts.path);
       if (!hit.found) { process.exitCode = 1; return; }
       console.log(formatProjected(hit.value));
       return;
     }
-    if (!out) { process.exitCode = 1; return console.log(`(no card matching "${ref}")`); }
+    if (!out) {
+      process.exitCode = 1;
+      const gone = depositedMatch(await board.events(), ref);
+      if (gone) return console.error(`card: "${ref}" was deposited — it is now the record ${gone.curie} (${gone.path})`);
+      return console.log(`(no card matching "${ref}")`);
+    }
     console.log(JSON.stringify(out, null, 2));
   });
 
@@ -1093,10 +1225,10 @@ program
   .summary('a card\'s named checklists — append-only registers of boolean status items (open↔done) with optional discard (--retract); whole-text restates active items + newcomers (preserves ticks; no hard-delete), --check/--uncheck by stable index, --check-all/--uncheck-all, --retract discards a criterion from the contract, read, and --incomplete gate')
   .option('-F, --body-file <path>', 'read the full desired list from a file (- for stdin): plain one-per-line (each line = open item) OR markdown checkboxes (`- [ ]` / `- [x]`); when any checkbox line is present only those count (prose ignored); restate active items + append newcomers (ticks preserved)')
   .option('--check <n>', 'set boolean done=true at 1-based n — repeatable and/or comma multi-index (1,2,3); merge-safe; list name defaults to the sole list when the card has exactly one', collectChecklistIndex)
-  .option('--uncheck <n>', 'set boolean done=false at 1-based n — repeatable and/or comma multi-index (1,2,3); sole-list default applies', collectChecklistIndex)
+  .option('--uncheck <n>', 'set boolean done=false at 1-based n — repeatable and/or comma multi-index (1,2,3); sole-list default applies; needs -m/--comment <text> (the finding behind it)', collectChecklistIndex)
   .option('--check-all', 'check every active item in the named list (or sole list when name omitted)')
-  .option('--uncheck-all', 'uncheck every active item in the named list (or sole list when name omitted)')
-  .option('--retract <n>', 'discard item(s) at 1-based n — the discard form of the boolean carrier: criterion left the contract (wrong, not merely unmet); append-only soft-discard; out of --incomplete/open; still rendered [~]; not uncheck, not hard-delete; multi-index + sole-list default', collectChecklistIndex)
+  .option('--uncheck-all', 'uncheck every active item in the named list (or sole list when name omitted); needs -m/--comment <text>')
+  .option('--retract <n>', 'discard item(s) at 1-based n — the discard form of the boolean carrier: criterion left the contract (wrong, not merely unmet); append-only soft-discard; out of --incomplete/open; still rendered [~]; not uncheck, not hard-delete; multi-index + sole-list default; needs -m/--comment <text> (why it left)', collectChecklistIndex)
   .option('--incomplete', 'gate query — exit nonzero if any active (non-discarded) item is unchecked (named list: that list must exist; unnamed: every list on the card; no lists → complete — require a name when a recipe needs a specific list)')
   .action(async (ref, list, items, opts) => {
     const { board, dataDir } = await openCtx();
@@ -1110,6 +1242,7 @@ program
     // --incomplete: exit code IS the answer. Mechanism is name-agnostic; recipes
     // that need "Acceptance Criteria" (or any list) must pass that name.
     if (opts.incomplete) {
+      refuseCommentOnRead('checklist --incomplete');
       const card = await board.card(ref);
       if (!card) throw new Error(`checklist: no card matching "${ref}"`);
       const { ok, open, missing } = incompleteReport(card.checklists, list ?? null);
@@ -1203,17 +1336,27 @@ program
       // One checklistToggle per index — each event stays merge-safe; batch is a CLI loop.
       const changed = [];
       const already = [];
+      const confirmed = []; // already ticked, but --check <n> -m recorded the comment as a re-check
       let lastCard = null;
       for (const pos of positions) {
-        const res = await board.checklistToggle(ref, listName, pos - 1, done);
+        // Only an explicit --check <n> may confirm an already-ticked item; --check-all never re-ticks.
+        const res = await board.checklistToggle(ref, listName, pos - 1, done, { confirm: wantCheck });
         lastCard = res.card;
-        if (res.changed) changed.push(pos);
+        if (res.confirmed) confirmed.push(pos);
+        else if (res.changed) changed.push(pos);
         else already.push(pos);
       }
       await rematerialize(board, dataDir);
       const label = done ? 'checked' : 'unchecked';
       const fmt = (xs) => xs.map((n) => `#${n}`).join(', ');
-      if (changed.length && already.length) {
+      if (confirmed.length) {
+        const parts = [
+          changed.length && `${label} "${listName}" ${fmt(changed)}`,
+          `re-checked ${changed.length ? '' : `"${listName}" `}${fmt(confirmed)} (already checked; comment recorded)`,
+          already.length && `${fmt(already)} already checked`,
+        ];
+        console.log(`${parts.filter(Boolean).join(', ')} on \`${handle(lastCard)}\``);
+      } else if (changed.length && already.length) {
         console.log(`${label} "${listName}" ${fmt(changed)} on \`${handle(lastCard)}\` (${fmt(already)} already ${label})`);
       } else if (changed.length) {
         console.log(`${label} "${listName}" ${fmt(changed)} on \`${handle(lastCard)}\``);
@@ -1243,11 +1386,285 @@ program
     }
 
     // read — every list, or a named one
+    refuseCommentOnRead('checklist (read)');
     const card = await board.card(ref);
     if (!card) throw new Error(`checklist: no card matching "${ref}"`);
     const rendered = renderChecklists(card.checklists, list ?? null);
     console.log(rendered || (list ? `"${list}" is empty` : 'no checklists on this card'));
   });
+
+// The one-fact read caps each list at this many entries (--all lifts it), so a fact
+// with hundreds of rows, subjects or citations still reads in about a screen.
+const FACT_READ_CAP = 10;
+
+// Facts — structured data beside prose: one CSV row per observation (see facts.js). The
+// file, not the log, is the store, so `fact` writes no event; its -m is the row's note.
+// A fact is cited in prose as `subject#key` (see citations.js); the reads follow one.
+program
+  .command('fact')
+  .argument('[subject]', 'what the fact is about: a card or record (stored the way a link stores it), or any namespace:id (board:kanbento, tenant:acme); or a citation subject#key, pasted as it stands, to read that fact; omit to list the board\'s facts, with how often each key is cited (counted by reading every card and record document)')
+  .argument('[pairs...]', 'key=value to record, one row each (key: dotted lowercase, e.g. pool.depth); or one bare key to read that fact')
+  .summary('record an observation as data, not prose — one CSV row per key=value about a subject, with a TTL; read a subject\'s current facts (and its links\', and those its document cites), one fact (subject#key, as cited in prose) with its history and where it is cited, a key across subjects (--key), or (no subject) the expired facts, the keys in use and every current fact')
+  .option('--ttl <d>', 'how long the reading can be trusted before it is read again: <n>h, <n>d, <n>w (up to ten years), or never — required on a key\'s first row, inherited from its latest row after')
+  .option('--unit <u>', 'the unit of the value (cards, days, %) — inherited from the key\'s latest row when omitted')
+  .option('--new', 'declare a key not yet in use (an unknown key is otherwise refused, with the nearest keys)')
+  .option('--key <key>', 'read one key across subjects: its TTL and unit, every subject that carries it, and where it is cited')
+  .option('--all', `reading one fact: list every row, subject and citation (each list is otherwise capped at ${FACT_READ_CAP})`)
+  .option('-m, --comment <note>', 'the row\'s note: how it was read, or why it moved', oneComment)
+  .action(async (subjectRef, pairs, opts) => {
+    const { board, dir, dataDir } = await openCtx();
+    const path = factsPath(dir);
+    const kv = pairs.filter((p) => p.includes('='));
+    const bare = pairs.filter((p) => !p.includes('='));
+    if (subjectRef?.includes('=')) {
+      const hash = subjectRef.indexOf('#');
+      const fix = hash > 0 && hash < subjectRef.indexOf('=') ? `${subjectRef.slice(0, hash)} ${subjectRef.slice(hash + 1)}` : `<subject> ${subjectRef}`;
+      throw new Error(`fact: "${subjectRef}" looks like a key=value pair — name the subject first: kanbento fact ${fix}`);
+    }
+    if (!kv.length) {
+      refuseCommentOnRead('fact (read)');
+      const writeOnly = ['ttl', 'unit', 'new'].filter((f) => opts[f] != null);
+      if (writeOnly.length) throw new Error(`fact: --${writeOnly[0]} goes with key=value pairs — nothing is being recorded`);
+    } else if (opts.all) throw new Error('fact: --all goes with reading one fact — nothing is listed when recording');
+    if (opts.key != null && (subjectRef || pairs.length)) throw new Error(`fact: --key reads a key across every subject — give no subject or pairs (one subject's: kanbento fact <subject>#${opts.key})`);
+    let facts;
+    try {
+      facts = loadFacts(dir);
+    } catch (e) {
+      throw new Error(`fact: ${e.message}`); // nothing is read or written past an unreadable file
+    }
+    const rows = facts?.rows ?? [];
+    const now = Date.now();
+
+    if (opts.key != null) return showFactKey({ board, dir }, opts.key, rows, now);
+    if (!subjectRef) { // the board-wide listing — the same lists FACTS.md holds
+      if (!facts) {
+        console.log('no facts yet — record one: kanbento fact <subject> key=value --new --ttl <d> -m "<how it was read>"');
+        return rematerialize(board, dataDir); // a FACTS.md left from a removed file goes
+      }
+      // the citation counts are the listing's own: FACTS.md never reads documents
+      const all = await citationsOnBoard({ board, dir }, { current: currentFacts(rows), ledger: keyLedger(rows) });
+      const byKey = new Map();
+      for (const c of all) if (c.row) byKey.set(c.key, (byKey.get(c.key) ?? 0) + 1);
+      const broken = all.filter((c) => !c.row).length;
+      const cited = { byKey, keys: byKey.size, total: all.length - broken, broken };
+      process.stdout.write(renderFacts(facts, board.manifest, { now, csv: { label: path, href: pathToFileURL(path).href }, cited }));
+      await rematerialize(board, dataDir); // refresh FACTS.md and the BOARD.md line with the listing
+      return;
+    }
+    if (kv.length && bare.length) throw new Error(`fact: "${bare[0]}" is not key=value — record pairs, or read one bare key, not both`);
+    if (bare.length > 1) throw new Error(`fact: read one key at a time (got ${bare.join(', ')})`);
+    // A subject may not contain `#`: in prose, subject#key is a citation.
+    if (kv.length && subjectRef.includes('#')) throw new Error(`fact: a subject may not contain "#" — subject#key is how a fact is cited; record as: kanbento fact <subject> key=value`);
+
+    if (kv.length) { // record
+      const { subject } = await resolveFactSubject({ board, dir }, subjectRef);
+      const who = await gitIdentity(dir)().catch(() => null);
+      const planned = planFacts(kv, { subject, rows, ttl: opts.ttl, unit: opts.unit, isNew: !!opts.new, note: verbComment ?? '', by: who?.name ?? who?.email ?? 'agent', at: new Date(now).toISOString() });
+      appendFacts(path, planned);
+      await rematerialize(board, dataDir);
+      const known = new Set(rows.map((r) => r.key));
+      console.log(`recorded ${planned.length} fact(s) about ${subject}`);
+      for (const r of planned) {
+        const how = known.has(r.key) ? (opts.ttl != null ? '' : ' (ttl inherited)') : ' (new key)';
+        console.log(`  ${r.key} = ${r.unit ? `${r.value} ${r.unit}` : r.value} · ttl ${r.ttl}${how}`);
+        console.log(`    cite as \`${citationOf(subject, r.key)}\``);
+      }
+      console.log(`-> ${path}`);
+      // A new key close to one in use may be the same thing under a second name: say so.
+      for (const key of new Set(planned.map((r) => r.key).filter((k) => !known.has(k)))) {
+        const near = nearKeys(key, known);
+        if (near.length) console.error(`⚠ new key ${key} is close to ${near.join(', ')} — if it is the same thing, record it under that key instead (a key is not renamed later)`);
+      }
+      return;
+    }
+
+    // A pasted citation: subject#key, exactly as it stands between the backticks.
+    let ref = subjectRef;
+    let key = bare[0];
+    const hash = subjectRef.indexOf('#');
+    if (hash >= 0) {
+      ref = subjectRef.slice(0, hash);
+      key = subjectRef.slice(hash + 1);
+      if (!ref) throw new Error(`fact: "${subjectRef}" names no subject — a citation is subject#key; to read a key across subjects: kanbento fact --key ${key}`);
+      if (bare.length) throw new Error(`fact: "${subjectRef}" already names its key — read it alone: kanbento fact ${subjectRef}`);
+      if (!KEY_RE.test(key)) {
+        const s = suggestKey(key);
+        throw new Error(`fact: "${key}" in "${subjectRef}" is not a fact key (dotted lowercase, each segment starting with a letter)${s ? ` — did you mean ${ref}#${s}?` : ''}`);
+      }
+    }
+    // A pasted citation whose subject names nothing is answered with the nearest subject
+    // that exists, as a mistyped key is; nothing else (a bare subject, two arguments) is.
+    const pasted = hash >= 0;
+    const nearest = async (raw) => subjectResolver({ manifest: board.manifest, cards: await board.pool(), records: () => recordIndex(board.manifest, dir) }).nearest(raw, { current: currentFacts(rows), key });
+    let read;
+    try {
+      read = await readFactSubject({ board, dir }, ref, rows);
+    } catch (e) {
+      const near = pasted ? await nearest(ref) : null;
+      if (near) e.message += ` — did you mean \`${citationOf(near, key)}\`?`;
+      throw e;
+    }
+    const { subject, piece } = read;
+    if (key) {
+      const near = pasted && !piece && !rows.some((r) => r.subject === subject) ? await nearest(subject) : null;
+      return showFact({ board, dir }, subject, key, rows, now, { all: !!opts.all, near });
+    }
+
+    // one subject: its current facts, those of the subjects it links to, and those its document cites
+    const current = currentFacts(rows);
+    const ledger = keyLedger(rows);
+    const cited = piece ? await citedInDocument({ board, dir }, piece, current, ledger) : new Map();
+    const own = [...(current.get(subject)?.values() ?? [])].sort((a, b) => a.key.localeCompare(b.key));
+    const stale = own.filter((r) => isExpired(r, now)).length;
+    console.log(own.length ? `${subject} — ${own.length - stale} current · ${stale} expired` : cited.size ? `${subject} — its document cites facts (below) · none recorded about ${subject} itself` : `${subject} — no facts yet`);
+    for (const r of own) console.log(`  ${factLine(r, now, { cite: true })}`);
+    if (!piece) return;
+    const seen = new Set([subject]);
+    const edges = refEdges(piece.kind === 'card' ? piece.card.payload?.refs : piece.record.refs).filter((e) => !seen.has(e.curie) && seen.add(e.curie));
+    const linked = edges.filter((e) => current.has(e.curie));
+    if (edges.length) {
+      console.log(`\nlinked (one hop) — ${linked.length} of ${edges.length} with facts`);
+      for (const e of linked) {
+        console.log(`  ${e.rel} → ${e.curie}`);
+        for (const r of [...current.get(e.curie).values()].sort((a, b) => a.key.localeCompare(b.key))) console.log(`    ${factLine(r, now, { cite: true })}`);
+      }
+    }
+    if (!cited.size) return;
+    const entries = [...cited.values()];
+    const expired = entries.filter((e) => e.row && isExpired(e.row, now)).length;
+    const missing = entries.filter((e) => !e.row).length;
+    console.log(`\ncited in its document — ${entries.length - expired - missing} fresh · ${expired} expired · ${missing} not found`);
+    for (const e of entries) {
+      const id = e.row ? citationOf(e.resolved, e.key) : citationOf(e.subject, e.key);
+      console.log(e.row ? `  \`${id}\` = ${factValue(e.row, now)}` : `  ⚠ \`${id}\` — not found: ${whyNotFound(e, { current, ledger })}`);
+      for (const c of e.cites) {
+        const as = citationOf(c.subject, c.key) === id ? '' : ` (as \`${citationOf(c.subject, c.key)}\`)`;
+        console.log(`    line ${c.line}${as}: ${c.text}`);
+      }
+    }
+  });
+
+// The facts a card's or record's document cites: one entry per fact, however it is
+// spelled, with every citation of it (line and text); a citation that finds no fact
+// keeps an entry per spelling, to say why. In document order.
+async function citedInDocument(ctx, piece, current, ledger) {
+  const cited = new Map();
+  const cits = citationsIn((await pieceDocument(piece, ctx.dir)).text);
+  if (!cits.length) return cited;
+  const resolve = subjectResolver({ manifest: ctx.board.manifest, cards: await ctx.board.pool(), records: () => recordIndex(ctx.board.manifest, ctx.dir), loose: looseSpelling(ctx) });
+  for (const c of cits) {
+    const j = await judgeCitation(c, { resolve, current, ledger });
+    if (!j) continue;
+    const id = j.row ? citationOf(j.resolved, j.key) : `?${citationOf(j.subject, j.key)}`;
+    if (!cited.has(id)) cited.set(id, { ...j, cites: [] });
+    cited.get(id).cites.push(j);
+  }
+  return cited;
+}
+
+// A fact's current value, age and TTL, with its expired marker — as the cited reads list it.
+function factValue(r, now) {
+  const exp = isExpired(r, now) ? ` · ⚠ expired ${ago(now - (r.atMs + r.ttlMs))}` : '';
+  return `${r.unit ? `${r.value} ${r.unit}` : r.value} · ${ago(now - r.atMs)} · ttl ${r.ttl}${exp}`;
+}
+
+// A subject to read: resolved the way a write would; a spelling that no longer
+// resolves (a re-slugged card) still reads the facts stored under it verbatim.
+async function readFactSubject(ctx, ref, rows) {
+  try {
+    return await resolveFactSubject(ctx, ref);
+  } catch (e) {
+    if (rows.some((r) => r.subject === ref)) return { subject: ref, piece: null };
+    throw e;
+  }
+}
+
+// A capped list: the first `cap` entries (or, `fromEnd`, the last), and how many are not shown.
+function capped(list, cap, { fromEnd = false } = {}) {
+  if (!Number.isFinite(cap) || list.length <= cap) return { shown: list, more: 0 };
+  return { shown: fromEnd ? list.slice(-cap) : list.slice(0, cap), more: list.length - cap };
+}
+const moreLine = (n, what) => `  … ${n} more ${what} not shown — --all lists every one`;
+
+// Where a fact (or a key) is cited: each as the document's reference, the line and its
+// text; a citation whose fact does not exist is marked, with why.
+function printCitedIn(cited, emptyHint, { why, cap = Infinity } = {}) {
+  if (!cited.length) {
+    if (emptyHint) console.log(`\ncited nowhere yet — ${emptyHint}`);
+    return;
+  }
+  const missing = cited.filter((c) => !c.row).length;
+  console.log(`\ncited in — ${cited.length}${missing ? ` · ${missing} find no fact` : ''}`);
+  const { shown, more } = capped(cited, cap);
+  for (const c of shown) {
+    console.log(`  ${c.ref}:${c.line}  ${c.text}`);
+    if (!c.row) console.log(`    ⚠ \`${citationOf(c.subject, c.key)}\` — not found: ${why(c)}`);
+  }
+  if (more) console.log(moreLine(more, 'citation(s)'));
+}
+
+// One fact: its current value, age and expiry in the header, its history with
+// direction, then its neighbours — the subject's other facts, the other subjects that
+// carry the key, and where it is cited. The read a pasted citation (subject#key) gives.
+// Each list is capped (the most recent history rows are kept) unless `all`. Each
+// neighbour is named by its citation, so the next read is a paste. `near`: the subject
+// a mistyped one most likely meant, when it names nothing.
+async function showFact(ctx, subject, key, rows, now, { all = false, near = null } = {}) {
+  const cap = all ? Infinity : FACT_READ_CAP;
+  const current = currentFacts(rows);
+  const ledger = keyLedger(rows);
+  const hist = inTimeOrder(rows.filter((r) => r.subject === subject && r.key === key));
+  if (!hist.length) {
+    const hint = ledger.has(key) ? '' : ` — no key "${key}" is in use${ledger.size ? ` (nearest: ${nearestKeys(key, ledger.keys()).join(', ')})` : ''}`;
+    const guess = near ? ` — nothing is recorded about ${subject}; did you mean \`${citationOf(near, key)}\`?` : '';
+    console.log(`no ${key} facts about ${subject}${guess}${hint}`);
+  } else {
+    const last = hist.at(-1);
+    const fresh = isExpired(last, now) ? `⚠ expired ${ago(now - (last.atMs + last.ttlMs))} — due a re-read` : Number.isFinite(last.ttlMs) ? `fresh until ${isoOrNull(last.atMs + last.ttlMs)?.slice(0, 16).concat('Z') ?? 'past what a date can hold'}` : 'never expires';
+    console.log(`${subject} · ${key} = ${last.unit ? `${last.value} ${last.unit}` : last.value} · ${ago(now - last.atMs)} · ${hist.length} row(s) · ttl ${last.ttl} · ${fresh}`);
+    const { shown, more } = capped(hist, cap, { fromEnd: true });
+    if (more) console.log(`  … ${more} earlier row(s) not shown — --all lists every row`);
+    for (const r of shown) console.log(`  ${r.at}  ${r.unit ? `${r.value} ${r.unit}` : r.value}${r.by ? ` — ${r.by}` : ''}${r.note ? `: ${r.note.replace(/\s*\r?\n\s*/g, ' ⏎ ')}` : ''}`);
+    const d = direction(hist);
+    if (d) console.log(`  ${describeDirection(d)}`);
+  }
+  const others = [...(current.get(subject)?.values() ?? [])].filter((r) => r.key !== key).sort((a, b) => a.key.localeCompare(b.key));
+  if (others.length) {
+    console.log(`\n${subject}'s other facts — ${others.length}`);
+    const { shown, more } = capped(others, cap);
+    for (const r of shown) console.log(`  ${factLine(r, now, { cite: true, brief: true })}`);
+    if (more) console.log(moreLine(more, 'fact(s)'));
+  }
+  const carriers = [...current.entries()].filter(([s, keys]) => s !== subject && keys.has(key)).map(([, keys]) => keys.get(key)).sort((a, b) => a.subject.localeCompare(b.subject));
+  if (carriers.length) {
+    console.log(`\nother subjects with ${key} — ${carriers.length}`);
+    const { shown, more } = capped(carriers, cap);
+    for (const r of shown) console.log(`  ${factLine(r, now, { cite: true, brief: true })}`);
+    if (more) console.log(moreLine(more, 'subject(s)'));
+  }
+  const cited = await citationsOnBoard(ctx, { current, ledger, match: (c) => c.key === key, keep: (j) => j.resolved === subject });
+  printCitedIn(cited, hist.length ? `cite it beside the number as \`${citationOf(subject, key)}\`` : null, { cap, why: (j) => whyNotFound(j, { current, ledger }) });
+}
+
+// One key across subjects: its TTL and unit, every subject that carries it with its
+// current value, and where any fact with that key is cited (one whose fact does not
+// exist marked). Not capped: this is the read that lists everything about a key.
+async function showFactKey(ctx, key, rows, now) {
+  const ledger = keyLedger(rows);
+  const current = currentFacts(rows);
+  const k = ledger.get(key);
+  if (!k) {
+    const s = KEY_RE.test(key) ? null : suggestKey(key);
+    console.log(`no key "${key}" is in use${s ? ` — a key is dotted lowercase (did you mean ${s}?)` : ledger.size ? ` (nearest: ${nearestKeys(key, ledger.keys()).join(', ')})` : ''}`);
+  } else {
+    const carriers = [...current.values()].filter((keys) => keys.has(key)).map((keys) => keys.get(key)).sort((a, b) => a.subject.localeCompare(b.subject));
+    console.log(`${key} — ttl ${k.ttl}${k.unit ? ` · unit ${k.unit}` : ''} · ${k.rows} row(s) on ${carriers.length} subject(s)`);
+    for (const r of carriers) console.log(`  ${factLine(r, now, { cite: true, brief: true })}`);
+  }
+  const cited = await citationsOnBoard(ctx, { current, ledger, match: (c) => c.key === key });
+  printCitedIn(cited, k ? `cite a fact beside its number as \`<subject>#${key}\`` : null, { why: (j) => whyNotFound(j, { current, ledger }) });
+}
 
 // Case-based decisioning — one namespace, two critical paths: `retain` a precedent, and read
 // the `taxonomy` (the default) to classify against. No "list the cases": the taxonomy hands
@@ -1589,6 +2006,7 @@ program
 
     // No ref (and no clear): list the active watches + their per-check state.
     if (!ref) {
+      refuseCommentOnRead('watch (list)');
       const watches = await board.watches();
       if (!watches.length) return void console.log('no active watches — register one with: kanbento watch <ref> --on <namespace:id> "<question>"');
       const state = await readWatchState(board.manifest?.board?.id);
@@ -1625,27 +2043,34 @@ program
 
 program
   .command('refs')
-  .argument('[curie]', 'target CURIE (type:slug) — show what points at it')
-  .summary('references: backlinks to a CURIE, a card\'s forward edges (--from), or a neighborhood (--around)')
-  .option('--from <ref>', "a card's outgoing edges, resolved")
-  .option('--around <curie>', 'walk the graph neighborhood around a CURIE')
+  .argument('[ref]', 'a card (any of its names) or a record (its CURIE) — show what points at it')
+  .summary('references: what points at a card or a record, a piece\'s forward edges (--from), or a neighborhood (--around)')
+  .option('--from <ref>', "a card's or a record's outgoing edges, resolved")
+  .option('--around <ref>', 'walk the graph neighborhood around a card or a record')
   .option('--depth <n>', 'neighborhood depth (with --around)', '2')
   .option('--rel <key>', 'filter to one relation (advances, evidence, about, implements, …)')
   .option('--type <type>', 'filter sources/targets to this type')
   .option('--frontier', 'list referenced-but-unresolved CURIEs, ranked by referrers — promotion candidates')
   .action(async (curie, opts) => {
     const { board, dir } = await openCtx();
+    // One lookup turns a name into a card for every mode (cardLookup, as brief uses):
+    // a name one card answers is that card, a deposited card's old name its record,
+    // and a name two cards share stays the text it is.
+    const pool = await board.pool();
+    const lookup = cardLookup(pool, depositAliases(await board.events()));
     if (opts.frontier) {
-      const cards = (await board.pool()).map((c) => ({ id: c.id, identity: c.binding?.identity ?? c.id, title: summary(c), type: c.type, refs: c.payload?.refs }));
+      const cards = pool.map((c) => ({ id: c.id, identity: c.binding?.identity ?? c.id, title: summary(c), type: c.type, refs: c.payload?.refs }));
       const records = await loadRecords(board.manifest, dir);
-      const fr = collectFrontier({ cards, records });
-      if (!fr.length) return console.log('(frontier empty — every reference resolves to a record)');
+      const fr = collectFrontier({ cards, records }, { lookup });
+      if (!fr.length) return console.log('(frontier empty — every reference resolves to a record or a card)');
       console.log('frontier · referenced but unresolved (promotion candidates)');
       for (const f of fr) console.log(`  ${f.refs}×  ${f.curie}`);
       return;
     }
     if (opts.from) {
-      const piece = await resolvePiece({ board, dir }, opts.from);
+      // a name nothing else answers may be a pool-deposited card's old name: read its record
+      const deposit = lookup.recordFor(opts.from);
+      const piece = (await resolvePiece({ board, dir }, opts.from)) ?? (deposit && (await resolvePiece({ board, dir }, deposit)));
       if (!piece) return console.log(`(no card or record matching "${opts.from}")`);
       const refs = piece.kind === 'card' ? piece.card.payload?.refs : piece.record.refs; // a record's frontmatter IS its forward edges
       const label = piece.kind === 'card' ? `${piece.card.id.slice(0, 8)} "${summary(piece.card)}"` : `${piece.record.curie} "${piece.record.title}"`;
@@ -1653,20 +2078,36 @@ program
       if (!edges.length) return console.log(`${label} — no outgoing refs`);
       console.log(`forward · ${label}`);
       const known = new Set((await loadRecords(board.manifest, dir)).map((r) => r.curie));
-      for (const c of await board.pool()) for (const h of cardHandles(c)) known.add(h); // card→card edges resolve to cards
+      for (const c of pool) for (const h of cardHandles(c)) known.add(h); // card→card edges resolve to cards
+      for (const e of edges) if (lookup.cardFor(e.curie) || lookup.recordFor(e.curie)) known.add(e.curie); // under any name, or to the record a card was deposited as
       for (const e of edges) console.log(`  ${e.rel}  ${e.curie}  ${await resolveMark(e.target, dir, known)}`);
       return;
     }
-    const target = opts.around ?? curie;
-    if (!target) throw new Error('refs: give a <curie>, or --from <ref>, or --around <curie>');
-    const cards = (await board.pool()).map((c) => ({ id: c.id, identity: c.binding?.identity ?? c.id, title: summary(c), type: c.type, state: c.state, refs: c.payload?.refs }));
+    let target = opts.around ?? curie;
+    if (!target) throw new Error('refs: give a card or a record, or --from <ref>, or --around <ref>');
+    const cards = pool.map((c) => ({ id: c.id, identity: c.binding?.identity ?? c.id, title: summary(c), type: c.type, state: c.state, refs: c.payload?.refs }));
     const records = await loadRecords(board.manifest, dir);
-    if (opts.around) return printNeighborhood(neighborhood({ cards, records }, board.manifest, target, { depth: Number(opts.depth) || 2, rel: opts.rel }));
-    const { groups, total } = collectBacklinks({ cards, records }, target, { rel: opts.rel, type: opts.type });
+    if (opts.around) {
+      const nb = neighborhood({ cards, records }, board.manifest, target, { depth: Number(opts.depth) || 2, rel: opts.rel, lookup });
+      return printNeighborhood(nb, lookup.cardFor(target) ? handle(lookup.cardFor(target)) : nb.start);
+    }
+    // A name one card answers gives that card's incoming links under each of its names.
+    // A pool-deposited card's old names name its record: a handle given here reads as
+    // the record, and edges stored under any of them count as backlinks. A name a live
+    // card answers (a slug reused after the deposit) stays the card's.
+    const card = lookup.cardFor(target);
+    const sharing = lookup.sharing(target);
+    // to stderr, so stdout stays what it was for a shared name
+    if (sharing.length) console.error(`⚠ "${target}" names ${sharing.length} cards (${sharing.map((c) => handle(c)).join(', ')}) — showing what refers to the name itself; a link stored under it is counted for neither card, so a handle shows only links stored under that card's own names`);
+    if (!card) target = lookup.recordFor(target) ?? target;
+    else if (card.type && card.slug) target = `${card.type}:${card.slug}`; // a typed card's CURIE still names its folder children
+    const aliases = card ? lookup.namesOf(card) : lookup.leftBy(target);
+    const { groups, total } = collectBacklinks({ cards, records }, card ? card.id : target, { rel: opts.rel, type: opts.type, aliases });
     const rec = records.find((r) => r.curie === target);
     const kids = records.filter((r) => r.parent === target); // taxonomy: nested under this CURIE (folder-derived)
-    if (!total && !kids.length && !rec) return console.log(`(nothing references or nests under ${target})`);
-    console.log(`${target}${statusTag(board.manifest, records, target)}`);
+    const heading = card ? handle(card) : target;
+    if (!total && !kids.length && !rec) return console.log(`(nothing references or nests under ${heading})`);
+    console.log(`${heading}${statusTag(board.manifest, records, target)}`);
     if (rec?.parent) console.log(`  ↑ part-of  ${rec.parent}`);
     if (kids.length) {
       console.log(`  ↓ children (${kids.length})`);
@@ -1692,6 +2133,42 @@ program
     console.log(`\n${evs.length} event(s) -> ${board.log.describe()}`);
   });
 
+// Verbs for a person at a terminal, not an agent: in --help and the README, never in
+// the operating guide, where they would hand an agent a dead end.
+const HUMAN_VERBS = new Set(['tui']);
+
+program
+  .command('tui')
+  .argument('[card]', 'open straight into this card (a handle, its slug or an id prefix)')
+  .summary('the board in a terminal, for humans — stage columns, card view, link picker (needs @kanbento/tui)')
+  .action(async (card) => {
+    const { dir } = resolveBoardDir(program.opts().board);
+    if (!hasManifest(dir)) throw new Error(`no board at ${dir} — run: kanbento init`);
+    const cliFile = fileURLToPath(import.meta.url);
+    const bun = process.versions.bun ? null : spawnSync('bun', ['--version'], { encoding: 'utf8' });
+    const plan = planTui({
+      isTTY: Boolean(process.stdin.isTTY && process.stdout.isTTY),
+      pkg: findTui({ resolveSpecifier: (s) => fileURLToPath(import.meta.resolve(s)), cliDir: dirname(cliFile) }),
+      runtime: pickRuntime({ versions: process.versions, execPath: process.execPath, bunVersion: bun?.status === 0 ? bun.stdout.trim() : null }),
+      card,
+    });
+    if (plan.error) {
+      console.error(plan.error);
+      process.exitCode = 1;
+      return;
+    }
+    // The TUI owns the terminal until it exits; its Ctrl-C is its own to handle.
+    const ignore = () => {};
+    process.on('SIGINT', ignore);
+    const code = await new Promise((done) => {
+      spawn(plan.cmd, plan.args, { cwd: dir, stdio: 'inherit', env: { ...process.env, KANBENTO_CLI: cliFile, KANBENTO_NODE: process.execPath } })
+        .on('error', (e) => { console.error(`kanbento tui: could not start ${plan.cmd}: ${e.message}`); done(1); })
+        .on('exit', (c, sig) => done(c ?? (sig ? 1 : 0)));
+    });
+    process.off('SIGINT', ignore);
+    process.exitCode = code;
+  });
+
 program
   .command('board')
   .summary('render + print the BOARD.md read-model projection')
@@ -1705,7 +2182,8 @@ program
     const filter = parseLane(opts.lane);
     if (filter) {
       const [axis, value] = Object.entries(filter)[0];
-      process.stdout.write(renderBoard(await board.pool(), board.manifest, { filter: { axis, value } }));
+      const events = await board.events();
+      process.stdout.write(renderBoard(await board.pool(events), board.manifest, { filter: { axis, value }, claims: claimsOn(events, board.manifest) }));
       console.error(`\n(filtered to ${axis}=${value} — printed, not written)`);
     } else {
       process.stdout.write(await materialize(board, path));
@@ -1744,29 +2222,23 @@ program
     // Built-in/harness runnables are not board records but are real targets for about
     // procedure:… (same shadow chain as `do`). Fold their CURIEs into dangling's known set.
     const knownExtra = await runnableKnownCuries(board.manifest, dir);
+    // A pool-deposited card's stored spellings (id, slug, CURIE) resolve to its record.
+    for (const h of depositAliases(await board.events()).keys()) knownExtra.add(h);
     const accretion = foldAccretion(await board.events()); // the shape signal reads the fold, not frontmatter
     const boundDocs = await indexCardBoundDocs(board.manifest, dir);
-    const { findings } = lintRecords({ cards, records }, board.manifest, {
+    const findings = [...lintRecords({ cards, records }, board.manifest, {
       exists: (p) => existsSync(resolve(dir, p)),
       knownExtra,
       accretion,
       scopes,
       dir,
       boundDocs,
-    });
-    // Protocol conformance over the enactment log — advisory, same as the record checks.
-    // The repertoire's pattern keys are advisory→strict (only strict rejects a key outside
-    // the core); then each card's enactments are checked against its OWN resolved protocol
-    // (per-enactment resolution from the log — self-describing enactments).
-    const boardRef = board.manifest.board?.id ?? 'board';
-    for (const msg of checkRepertoireStrict(board.manifest)) findings.push({ kind: 'protocol', ref: boardRef, message: msg });
-    const events = await board.events();
-    const cardIds = [...new Set(events.filter((e) => e.type === 'MoveActed').map((e) => e.cardId))];
-    for (const cardId of cardIds) {
-      const cardEvents = events.filter((e) => e.cardId === cardId);
-      const { proto } = await resolveGoverning(board.manifest, dir, { events, cardId });
-      findings.push(...lintProtocolEnactments({ events: cardEvents, proto }));
-    }
+    }).findings, ...lintFacts(dir)]; // malformed facts rows ([] when the board has no facts file)
+    // Citations of facts that do not exist (an unreadable facts file is reported above;
+    // its citations are then judged against no facts).
+    let factRows = [];
+    try { factRows = loadFacts(dir)?.rows ?? []; } catch { /* reported by lintFacts */ }
+    findings.push(...await lintCitations({ board, dir }, { current: currentFacts(factRows), ledger: keyLedger(factRows) }));
     const ok = findings.length === 0;
     if (opts.format === 'json') {
       console.log(JSON.stringify(findings, null, 2));
@@ -1857,6 +2329,7 @@ program
   .summary('bring an existing board current with the installed kanbento — regenerate generated artifacts, reconcile structural drift')
   .option('--dry-run', 'show what would change without writing')
   .action(async (opts) => {
+    if (opts.dryRun) refuseCommentOnRead('upgrade --dry-run');
     // Layout first: a ≤0.2 store must be migrated before the board can open at all.
     {
       const { dir } = resolveBoardDir(program.opts().board);
@@ -2056,6 +2529,20 @@ const TEMPLATES = {
 };
 const DEFAULT_TEMPLATE = 4;
 
+// One flag, one spelling, on every verb that writes events (COMMENTED_VERBS).
+const findVerb = (path) => path.split(' ').reduce((cmd, n) => cmd?.commands.find((c) => c.name() === n), program);
+for (const name of COMMENTED_VERBS) {
+  const cmd = findVerb(name);
+  if (!cmd) throw new Error(`COMMENTED_VERBS names "${name}", which is not a verb`);
+  cmd.option(COMMENT_FLAG, COMMENT_HELP, oneComment);
+}
+// The refusing verbs parse the flag (hidden — never advertised) only to answer it with the reason.
+for (const name of Object.keys(COMMENT_REFUSED)) {
+  const cmd = findVerb(name);
+  if (!cmd) throw new Error(`COMMENT_REFUSED names "${name}", which is not a verb`);
+  cmd.addOption(new Option(COMMENT_FLAG).hideHelp());
+}
+
 try {
   // Detached auto-sharpener (fireNaming) re-enters here — no public naming verb.
   if (await runFireNamingEntry()) process.exit(0);
@@ -2149,6 +2636,7 @@ async function finalizeBoard(dir, label) {
     log: new FileLog(dataFilePath(dir, 'events.jsonl')),
     boardDir: dir,
     identify: gitIdentity(dir),
+    session: harnessSession(),
   });
   await regenerateGenerated(board, dir, dataDir);
   console.log('  .kanbento/  manifest · data/ · AGENTS.md · EVOLVING.md · views/BOARD.md · views/maps/');
@@ -2172,9 +2660,11 @@ function describeVerbs() {
       .join(' '),
     options: c.options.filter((o) => !o.hidden && !o.flags.includes('--help')).map((o) => o.flags),
     summary: c.summary() || c.description() || '',
+    ...(COMMENT_REFUSED[prefix + c.name()] ? { refusesComment: COMMENT_REFUSED[prefix + c.name()] } : {}),
   });
   const out = [];
   for (const c of program.commands) {
+    if (HUMAN_VERBS.has(c.name())) continue;
     out.push(describe(c));
     for (const sub of c.commands) out.push(describe(sub, `${c.name()} `)); // one level of nesting (e.g. `network join`)
   }
@@ -2292,6 +2782,8 @@ async function writeManifest(path, manifest) {
 // (`procedure`) AND an agreement (the fuller Ready·Body·Done form) — surface BOTH: the
 // worker pointer, then the DoR the work is now under and the DoD it must reach (the agent
 // opens the files for the bodies). A single-declaration stage prints exactly its one form.
+// A done-role stage's entry criteria ARE its DoD (entryLabel — as its gate checklist seeds
+// them), so it prints one Done (DoD) heading: its Ready criteria, then any Done ones not repeated.
 function surfaceContract(manifest, state, dir) {
   const proc = stageProcedurePath(manifest, state);
   if (proc) console.log(`▶ procedure: ${resolve(dir, proc)}`);
@@ -2304,10 +2796,90 @@ function surfaceContract(manifest, state, dir) {
       const show = (label, cs) => {
         if (cs.length) console.log(`  ${label}\n` + cs.map((c) => `      ${c.text}`).join('\n'));
       };
-      show('Ready (DoR)', ready); // what the work is now under
-      show('Done (DoD)', done); // what it must satisfy to leave — verified independently
+      if (entryLabel(stageById(manifest, state)) === 'DoD') {
+        const seen = new Set(ready.map((c) => c.text));
+        show('Done (DoD)', [...ready, ...done.filter((c) => !seen.has(c.text))]);
+      } else {
+        show('Ready (DoR)', ready); // what the work is now under
+        show('Done (DoD)', done); // what it must satisfy to leave — verified independently
+      }
     }
   }
+}
+
+// What the brief reads from outside the log: the board's in-flight cards, each card
+// worktree's touched paths (read once per card), and how cards here usually go (the
+// commit→done figure `kanbento metrics` prints, its default window). Each is left out
+// when there is nothing to say.
+function outsideLog(cards, events, manifest, dataDir) {
+  const inFlight = cards.filter((c) => !c.archived && ['commit', 'active', 'loop'].includes(stageById(manifest, c.state)?.role));
+  const pathsOf = new Map();
+  const paths = async (id) => {
+    if (!pathsOf.has(id)) pathsOf.set(id, await cardWorktreePaths({ dataDir, cardId: id }).catch(() => null));
+    return pathsOf.get(id);
+  };
+  // The other in-flight cards whose worktrees touch `mine` (a card's touched paths).
+  const overlaps = async (id, mine) => {
+    const out = [];
+    if (!mine?.length) return out;
+    const set = new Set(mine);
+    for (const other of inFlight) {
+      if (other.id === id) continue;
+      const shared = ((await paths(other.id)) ?? []).filter((p) => set.has(p));
+      if (shared.length) out.push({ handle: handle(other), paths: shared });
+    }
+    return out;
+  };
+  const cycle = foldMetrics(events, manifest).delivery.cycle;
+  const usual = cycle.medianMs != null ? { text: `median ${dur(cycle.medianMs)} commit→done (last 7 days, ${cycle.n} card${cycle.n === 1 ? '' : 's'})` } : null;
+  return { inFlight, paths, overlaps, usual };
+}
+
+// The pickup note, one line per card this verb took up from another session (pickup.js
+// decides which), printed after the verb's own output. It reads the log only — no git,
+// no metrics; the rest is `kanbento brief`.
+async function printPickups(board, log) {
+  const written = log.written;
+  const session = harnessSession();
+  // Nothing to read unless this call wrote with a session (pickedUp needs one too):
+  // a call outside any harness, or one that wrote nothing, never touches the log here.
+  if (!session?.id || !written.some((e) => e.session?.id === session.id)) return;
+  const after = await log.latest();
+  const ids = new Set(written.map((e) => e.eventId));
+  const before = after.filter((e) => !ids.has(e.eventId));
+  const taken = pickedUp({ before, written, session, manifest: board.manifest });
+  if (!taken.length) return;
+  const byId = new Map((await board.pool(after)).map((c) => [c.id, c]));
+  for (const id of taken) {
+    const card = byId.get(id);
+    const note = card && pickupNote({ handle: handle(card), cardId: id, before, manifest: board.manifest });
+    if (note) console.log(note);
+  }
+}
+
+// The brief: one card's board line, then its claim, work and scope (pickup.js cardBrief),
+// then what is recorded on it in any stage — lists, links, doc (brief.js) — for whoever
+// asks: the holder, another session, a caller outside any harness. A read: it appends
+// nothing, so it never moves the claim and the pickup note never prints for it.
+// Overlaps are read only while the card is in flight; the records only here.
+async function printBrief(board, dir, dataDir, ref) {
+  const events = await board.events();
+  const card = await board.card(ref);
+  if (!card) { console.log(`(no card matching "${ref}")`); process.exitCode = 1; return; }
+  const cards = await board.pool(events);
+  const manifest = board.manifest;
+  const now = Date.now();
+  const stage = stageById(manifest, card.state);
+  const { inFlight, paths, overlaps, usual } = outsideLog(cards, events, manifest, dataDir);
+  const flying = inFlight.some((c) => c.id === card.id);
+  const line = `${GLYPH[stage?.role] ?? '·'} ${card.state ?? '?'}${card.archived ? ' (archived)' : ''} · ${cardLine(card, stage, now, '', loopCeiling(manifest), claimOf(events, card.id, manifest))}`;
+  const lines = cardBrief({ line, cardId: card.id, events, manifest, now, session: harnessSession(),
+    overlaps: flying ? await overlaps(card.id, await paths(card.id)) : [], usual });
+  const records = await loadRecords(manifest, dir, { tolerant: true });
+  lines.push(...listsPart(card.checklists, handle(card)),
+    ...linksPart({ card, cards, records, manifest, deposited: depositAliases(events) }),
+    ...docPart(card.binding?.path ? relative(repoRoot(dir), resolve(dir, card.binding.path)) : null));
+  console.log(lines.join('\n'));
 }
 
 function printMove({ card, warnings, loop }) {
@@ -2332,7 +2904,8 @@ async function submitTo(destArg, { body, title }, kind, origin) {
   }
   const dataDir = dataDirIn(dir);
   // The submitter's identity, not the destination's — who pushed the request in.
-  const board = await openBoard({ manifestPath: manifestPathIn(dir), log: new FileLog(dataFilePath(dir, 'events.jsonl')), boardDir: dir, identify: gitIdentity(process.cwd()) });
+  const board = await openBoard({ manifestPath: manifestPathIn(dir), log: new FileLog(dataFilePath(dir, 'events.jsonl')), boardDir: dir, identify: gitIdentity(process.cwd()), session: harnessSession(), comment: verbComment });
+  openedBoards.push(board);
   const card = await board.capture({ source: `${kind}:${origin}`, body: body.trim(), title, payload: { from: origin } });
   await materialize(board, join(dataDir, 'views', 'BOARD.md')); // refresh the destination's read model
   fireNaming(card.id, dir); // a request IS a capture on the dest board — name it there too
@@ -2385,7 +2958,7 @@ function parseNameReply(stdout) {
 // to slugEvaluator) — a script stub in tests keeps the suite off the network.
 // Internal auto-sharpener only; the user-facing re-pin is elaborate --slug/--title.
 async function nameCard(manifest, card) {
-  const cmd = manifest.nameEvaluator ?? manifest.slugEvaluator ?? 'claude -p --model haiku "$KANBENTO_PROMPT"';
+  const cmd = manifest.nameEvaluator ?? manifest.slugEvaluator ?? defaultJudge({ fast: true });
   const detail = card.body && card.body !== summary(card) ? `\n\nDetail:\n${card.body.slice(0, 600)}` : '';
   const prompt = `Name this work item by its subject. Reply with ONLY a JSON object {"title":"...","slug":"..."}.
 - title: a one-line handle (a few words, no leading verb, no filler)
@@ -2437,6 +3010,7 @@ async function runFireNamingEntry() {
       boardDir: dir,
       observe: gitObserver(dir),
       identify: gitIdentity(dir),
+      session: harnessSession(),
     });
     card = await board.card(id);
     if (!card) return true; // gone — best-effort, detached
@@ -2669,8 +3243,8 @@ function statusTag(manifest, records, curie) {
   return ` [${rec.status}${bad ? ` ⚠ not in ${terms.join('|')}` : ''}]`;
 }
 
-function printNeighborhood(nb) {
-  console.log(`neighborhood · ${nb.start} (${nb.nodes.length} node(s))`);
+function printNeighborhood(nb, title = nb.start) {
+  console.log(`neighborhood · ${title} (${nb.nodes.length} node(s))`);
   if (!nb.edges.length) return console.log('  (no edges)');
   const lbl = (key) => (nb.label.get(key)?.kind === 'card' ? `card:${key.slice(0, 8)}` : key);
   const seen = new Set();
@@ -2729,11 +3303,18 @@ function capRels(rels, n) {
   return out;
 }
 
+// A stage's gate counts as dor/dod. A done-role stage's entry criteria are its DoD (entryLabel),
+// so they count as dod there. Print-only: the compiled baseline keeps raw entry/exit counts.
+function gateSummary(g, stage) {
+  const [dor, dod] = entryLabel(stage) === 'DoD' ? [0, g.entry + g.exit] : [g.entry, g.exit];
+  return ` gate=dor${dor}/dod${dod}${g.agreement ? '+agr' : ''}`;
+}
+
 function printProgram(p) {
   console.log(`  wip: ${p.wipEnforcement}`);
   console.log(
     `  stages: ${p.stages
-      .map((s) => `${s.id}(${s.role}${s.wip != null ? ` wip=${s.wip}` : ''}${s.gate ? ` gate=dor${s.gate.entry}/dod${s.gate.exit}${s.gate.agreement ? '+agr' : ''}` : ''})`)
+      .map((s) => `${s.id}(${s.role}${s.wip != null ? ` wip=${s.wip}` : ''}${s.gate ? gateSummary(s.gate, s) : ''})`)
       .join(' -> ')}`,
   );
   console.log(`  types: ${Array.isArray(p.types) ? p.types.join(', ') || '(none)' : p.types}`);

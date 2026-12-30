@@ -9,6 +9,7 @@ import { parseCurie } from './refs.js';
 import { resolveProcedure, parseCadence } from './commands.js';
 import { writeFrontmatterField, removeFrontmatterField } from './frontmatter.js';
 import { openBoard } from './kernel.js';
+import { harnessSession } from './harness-profiles.js';
 import { FileLog } from './eventlog.js';
 import { readConfig, runnerTemplate, resolveGrant, grantSummary, assembleRunner, runShell } from './runnercmd.js';
 
@@ -144,7 +145,7 @@ export function renderPlist({ label, node, cliEntry, slug, boardId, hour, minute
   const argv = [node, cliEntry, 'schedule', fireKey, '--fire'];
   const args = argv.map((a) => `    <string>${xmlEscape(a)}</string>`).join('\n');
   // launchd spawns the job with a minimal PATH (/usr/bin:/bin:/usr/sbin:/sbin), so the runner's
-  // `claude` (or any bare command) isn't found and the morning run dies with exit 127. Bake the
+  // `claude`/`grok` (or any bare command) isn't found and the morning run dies with exit 127. Bake the
   // registering user's PATH in so the runner spawn resolves it — frozen at registration, so
   // re-register to refresh. Omitted entirely when empty (legacy plists carry no such block).
   const envBlock = pathEnv
@@ -297,7 +298,7 @@ export async function registerSchedule({ board, dir }, name, opts = {}) {
     hour,
     minute,
     outPath: logPath(slug, boardId),
-    pathEnv: process.env.PATH, // launchd's minimal PATH can't find the runner's `claude`; freeze ours (re-register to refresh)
+    pathEnv: process.env.PATH, // launchd's minimal PATH can't find the runner's harness binary; freeze ours (re-register to refresh)
   });
   await writeFile(plist, xml, 'utf8');
 
@@ -473,7 +474,7 @@ export async function fireSchedule(_ctx, name, opts = {}) {
     }
     return { slug, ran: true, exitCode: 0, witnessed };
   }
-  // Exit 127 is `command not found` — almost always the runner (`claude`) off launchd's minimal
+  // Exit 127 is `command not found` — almost always the runner's harness binary off launchd's minimal
   // PATH. Name the fix so a silent morning failure is self-diagnosing.
   if (code === 127) {
     return {
@@ -495,6 +496,7 @@ async function witnessInvocation(boardDir, curie) {
     manifestPath: manifestPathIn(boardDir),
     log: new FileLog(dataFilePath(boardDir, 'events.jsonl')),
     boardDir,
+    session: harnessSession(),
   });
   await board.procedureInvoked(curie, { by: 'schedule' });
 }

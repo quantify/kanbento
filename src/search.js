@@ -85,13 +85,26 @@ export function buildIndex(docs) {
     storeFields: STORE_FIELDS,
     // A term missing on a doc must not blow up the tokenizer.
     extractField: (doc, field) => doc[field] ?? '',
+    tokenize,
   });
   mini.addAll(docs);
   return mini;
 }
 
-// The search-time options: prefix + fuzzy on, title/slug boosted above body.
-const SEARCH_OPTIONS = { prefix: true, fuzzy: 0.2, boost: { title: 3, slug: 3 } };
+// MiniSearch's default splits on spaces and punctuation only; symbols (` = < > | and
+// the like) would stay glued to a word, so `compile` in backticks never met "compile".
+// Set on the index, it tokenizes queries the same way.
+const SPACE_PUNCTUATION_OR_SYMBOL = /[\n\r\p{Z}\p{P}\p{S}]+/u;
+const tokenize = (text) => text.split(SPACE_PUNCTUATION_OR_SYMBOL);
+
+// The search-time options: prefix + fuzzy on, title/slug boosted above body. A word of
+// one or two letters matches exactly only — expanded, "a" reaches nearly every document.
+const expands = (term) => term.length > 2;
+const SEARCH_OPTIONS = {
+  prefix: expands,
+  fuzzy: (term) => (expands(term) ? 0.2 : false),
+  boost: { title: 3, slug: 3 },
+};
 
 // Parse the flat v1 grammar. Tokens are whitespace-split; uppercase AND/OR/NOT are the
 // only reserved words. Returns { include, exclude, combineWith } — `include` the positive
